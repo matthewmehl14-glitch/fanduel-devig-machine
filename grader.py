@@ -474,7 +474,6 @@ CLV_RULES = [
     ("Lucky Charm", meets_lucky, LUCKY_START),
     ("Retail", meets_retail, RETAIL_START),
     ("PJ", meets_pj, PJ_START),
-    ("'Merica", meets_merica, MERICA_START),
     ("Hope", meets_hope, HOPE_START),
     ("My rule", meets_rule, RULE_START),
     ("Candidate", meets_candidate, CANDIDATE_START),
@@ -777,7 +776,7 @@ def build_report(batch, all_rows):
         kvalue = _table(["", "Rec", "Units", "ROI"], ktable, [12, 8, 7, 6])
     else:
         kvalue = "No graded Calienta plays yet."
-    fields.append({"name": "🚒 Calienta (NHL SOG Unders ≥4%, BOTH or FD • NBA Points Unders, BOTH)", "value": kvalue})
+    fields.append({"name": "🚒 Calienta (NHL SOG Unders ≥4%, BOTH • NBA Points Unders, BOTH)", "value": kvalue})
 
     # 5m) Lucky Charm — live since LUCKY_START, plus a backtest from LUCKY_BACKTEST_FROM
     lc_all = [r for r in graded if meets_lucky(r) and (r["Timestamp"] or "")[:10] >= LUCKY_BACKTEST_FROM]
@@ -828,30 +827,7 @@ def build_report(batch, all_rows):
     fields.append({"name": "🏀 PJ (NHL SOG: BOTH or −111 to −149 • NBA BetMGM Unders • NFL Receptions Unders, FD)",
                    "value": pvalue})
 
-    # 5q) 'Merica — live since MERICA_START, plus a backtest from MERICA_BACKTEST_FROM
-    me_all = [r for r in graded if meets_merica(r) and (r["Timestamp"] or "")[:10] >= MERICA_BACKTEST_FROM]
-    me_live = [r for r in me_all if r["Timestamp"][:10] >= MERICA_START]
-    if me_all:
-        mdays = defaultdict(list)
-        for r in me_live:
-            mdays[r["Timestamp"][:10]].append(r)
-        bm_live, bm_all = _bucket(me_live), _bucket(me_all)
-        mtable = [[f"Since {MERICA_START[5:]}", _rec(bm_live), _units(bm_live), _roi(bm_live)]]
-        for mday in sorted(mdays)[-5:]:
-            b = _bucket(mdays[mday])
-            mtable.append([mday[5:], _rec(b), _units(b), _roi(b)])
-        for part, f in [("  NHL Unders", lambda r: r.get("Sport") == "icehockey_nhl"),
-                        ("  NFL Rec U", lambda r: r.get("Sport") == "americanfootball_nfl"),
-                        ("  NBA 3s U", lambda r: r.get("Sport") == "basketball_nba" and r.get("Market") == "Threes"),
-                        ("  NBA Pts O", lambda r: r.get("Sport") == "basketball_nba" and r.get("Market") == "Points")]:
-            b = _bucket([r for r in me_all if f(r)])
-            mtable.append([part, _rec(b), _units(b), _roi(b)])
-        mtable.append([f"Back {MERICA_BACKTEST_FROM[5:]}+", _rec(bm_all), _units(bm_all), _roi(bm_all)])
-        mvalue = _table(["", "Rec", "Units", "ROI"], mtable, [12, 8, 8, 6])
-    else:
-        mvalue = "No graded 'Merica plays yet."
-    fields.append({"name": "🇺🇸 'Merica (NHL SOG + Saves Unders • NFL Receptions Unders • NBA Threes Unders • NBA Points Overs)",
-                   "value": mvalue})
+    # 5q) 'Merica retired Nov 28 (−34u live since Nov 18); meets_merica stays in common.py
 
     # 5g) Hope — live since HOPE_START, plus a backtest from HOPE_BACKTEST_FROM
     hope_all = [r for r in graded if meets_hope(r) and (r["Timestamp"] or "")[:10] >= HOPE_BACKTEST_FROM]
@@ -884,7 +860,7 @@ def build_report(batch, all_rows):
                                                        ("Calienta", meets_calienta),
                                                        ("Lucky Charm", meets_lucky),
                                                        ("PJ", meets_pj),
-                                                       ("'Merica", meets_merica)])})
+                                                       ("Retail", meets_retail)])})
         cur = _clv_values(st_rows)
         stc = [v for v in (safe_float(r.get("Study CLV %")) for r in st_rows) if v is not None]
         sb = [r for r in st_rows if safe_float(r.get("Study CLV %")) is not None]
@@ -1008,14 +984,11 @@ def build_report(batch, all_rows):
                     "value": "DK / BetMGM / Caesars / FanDuel • −150 to +130 • edge ≤8% • consensus agrees • Over haircut\n"
                              + _rule_section(meets_retail, rt_all, rt_live, RETAIL_START, RETAIL_BACKTEST_FROM)})
     compact.append({"name": "🚒 Calienta",
-                    "value": "NHL SOG Unders, edge ≥4%, BOTH or FD • NBA Points Unders, BOTH\n"
+                    "value": "NHL SOG Unders, edge ≥4%, BOTH • NBA Points Unders, BOTH\n"
                              + _rule_section(meets_calienta, cal_all, cal_live, CAL_START, CAL_BACKTEST_FROM)})
     compact.append({"name": "🏀 PJ",
                     "value": "NHL SOG: BOTH or −111 to −149 • NBA BetMGM Unders • NFL Receptions Unders, FD\n"
                              + _rule_section(meets_pj, pj_all, pj_live, PJ_START, PJ_BACKTEST_FROM)})
-    compact.append({"name": "🇺🇸 'Merica",
-                    "value": "NHL SOG + Saves Unders • NFL Receptions Unders • NBA Threes Unders • NBA Points Overs\n"
-                             + _rule_section(meets_merica, me_all, me_live, MERICA_START, MERICA_BACKTEST_FROM)})
 
     # (🔬 study weights retired from the card on Nov 12; still logged and in the Full report)
     footer = ("⚠️ **Totals mismatch:** " + "; ".join(failed)) if failed else "✅ Totals verified"
