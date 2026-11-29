@@ -838,12 +838,11 @@ def add_model(rows):
 
 
 def _model_bit(r):
-    if not r.get("Model Prob %"):
+    """Projection only. The backtest (Nov 28) showed the model's win % and edge add nothing beyond the
+    market, so they stay in the log but aren't shown."""
+    if not r.get("Model Proj"):
         return ""
-    side = "under" if r["Side"] == "Under" else "over"
-    edge = safe_float(r.get("Model Edge %"), 0)
-    return (f"🧮 **Model: {float(r['Model Prob %']):.0f}% {side}** (proj {r['Model Proj']}) • "
-            f"{'✅' if edge > 0 else '❌'} edge {edge:+.1f}%")
+    return f"🧮 proj {r['Model Proj']}"
 
 
 def _l10_bit(r, long=False):
@@ -954,8 +953,8 @@ def send_discord_digest(new_rows, run_ts):
         return (f"{emoji} **{r['Player']}** {_short_side(r)}\n"
                 f"**{_odds_pct(r['Odds'])} @ {r['Bookmaker']}** • **{r['Kelly Units']}u (${r['Bet Amount']})** • "
                 f"edge {float(r['Edge %']):.2f}% • {_method_word(r)}{_bet_link(r)}\n"
-                + (f"{_l10_bit(r, True)}\n" if r.get("L10 Hits") else "")
-                + (f"{_model_bit(r)}\n" if r.get("Model Prob %") else "") +
+                + (f"{_l10_bit(r, True)}" + (f" • {_model_bit(r)}" if r.get("Model Proj") else "") + "\n"
+                   if r.get("L10 Hits") else (f"{_model_bit(r)}\n" if r.get("Model Proj") else "")) +
                 f"{r['Game']} • 🕒 {fmt_start(r['Commence Time'])}" + (f" • also {also}" if also else ""))
 
     entries = []   # (text, is_play)
