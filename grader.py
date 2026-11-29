@@ -37,7 +37,7 @@ from common import (
     R5_BACKTEST_FROM, R5_BOOK, R5_MAX_ODDS, R5_MIN_ODDS, R5_START, meets_rule5,
     R3_BACKTEST_FROM, R3_MAX_EDGE, R3_MAX_ODDS, R3_MIN_EDGE, R3_MIN_ODDS, R3_START, meets_rule3, UNIT_SIZE, american_to_decimal, load_rows, match_name,
     normalize_name, parse_american, parse_iso, safe_float, save_rows, similarity,
-    PIN_SHADOW_FILE, withpin_view,
+    PIN_SHADOW_FILE, withpin_view, CHASE_START,
 )
 
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
@@ -1053,6 +1053,16 @@ def build_report(batch, all_rows, shadow_rows=None):
     compact.append({"name": "🚒 Calienta",
                     "value": "NHL SOG Unders, edge ≥4%, BOTH • NBA Points Unders, BOTH\n"
                              + _rule_section(meets_calienta, cal_all, cal_live, CAL_START, CAL_BACKTEST_FROM)})
+    ch_rows = [r for r in graded if r.get("Chase") and (r["Timestamp"] or "")[:10] >= CHASE_START]
+    if ch_rows:
+        ret_other = [r for r in graded if (r["Timestamp"] or "")[:10] >= CHASE_START and not r.get("Chase")
+                     and r["Bookmaker"] in ("DraftKings", "BetMGM", "Caesars")]
+        tbl = [["Confirmed"] + _flat([r for r in ch_rows if r["Chase"] == "confirmed"]),
+               ["Unconfirmed"] + _flat([r for r in ch_rows if r["Chase"] != "confirmed"]),
+               ["Other DK/MGM/CZR"] + _flat(ret_other)]
+        compact.append({"name": f"🏃 Chase since {CHASE_START[5:]} (flat 1u)",
+                        "value": "FanDuel moved ≥3 pts, retail book stale • confirmed = Novig moved too\n"
+                                 + _table(["", "Rec", "Units", "ROI", "BeatCl", "NovCLV"], tbl, [16, 8, 7, 5, 7, 7])})
     compact.append({"name": "🏀 PJ",
                     "value": "NHL SOG: BOTH or −111 to −149 • NBA BetMGM Unders • NFL Receptions Unders, FD\n"
                              + _rule_section(meets_pj, pj_all, pj_live, PJ_START, PJ_BACKTEST_FROM)})
