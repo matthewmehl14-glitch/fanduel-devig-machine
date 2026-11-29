@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+import model
 from common import (
     CT, UNIT_SIZE, american_to_decimal, american_to_prob, fmt_american,
     load_rows, match_name, STUDY_AGREE_EDGE, meets_gemini, meets_pj, meets_merica, meets_retail, CAL_MIN_EDGE, calibrated_prob_edge, fit_calibration, meets_lucky, meets_wtf, meets_calienta, meets_candidate, meets_chaching, meets_dogs, meets_rule, meets_hope, meets_rule3, meets_rule5, meets_unders, normalize_name, parse_american, parse_iso,
@@ -46,7 +47,7 @@ BOOK_WEIGHTS = {
 # Books a play can be logged at. Reference-only books still shape the fair price, but a play is
 # never logged at them; when one has the best price, the next-best bettable book gets the play.
 BETTABLE_BOOKS = {"novig", "fanduel", "draftkings", "betmgm", "williamhill_us"}
-SCANNER_VERSION = "2026-11-26"   # Caesars fixed, Pinnacle/Fanatics added, theScore/Fanatics reference-only
+SCANNER_VERSION = "2026-11-29"   # model probability added (shadow); Novig/BetMGM bet links
 ANCHOR_BOOKS = {"novig", "fanduel"}
 
 # Shadow "study" weights from the published player-prop study. Only books we already pull are
@@ -727,6 +728,83 @@ def add_l10(rows):
             _l10_warn(("err", type(e).__name__), f"lookup error {type(e).__name__}: {e}")
 
 
+# ------------------------------------------------------------------ model probability (shadow)
+# A projection for every new play from the player's ESPN game log (see model.py). Logged and shown in
+# Discord only: it never changes what is logged, staked or put on the bet list.
+MODEL_MAX_PLAYS = 120     # cap ESPN lookups per scan
+
+
+def _minutes(g, sport):
+    """Minutes (NBA) or time on ice in minutes (NHL) for one game-log row, else None."""
+    keys = ((("n", "minutes"), ("l", "MIN")) if sport.startswith("basketball")
+            else (("n", "timeOnIce"), ("l", "TOI")) if sport.startswith("icehockey") else ())
+    for k in keys:
+        raw = g.get(k)
+        if raw in (None, "", "--", "-"):
+            continue
+        s = str(raw).strip()
+        if ":" in s:
+            mm, _, ss = s.partition(":")
+            v, sec = safe_float(mm), safe_float(ss)
+            if v is not None:
+                return v + (sec or 0) / 60.0
+        else:
+            v = safe_float(s)
+            if v is not None:
+                return v
+    return None
+
+
+def add_model(rows):
+    """Fill 'Model Proj', 'Model Prob %' (for the logged side), 'Model Edge %', 'Model Games'. Never raises."""
+    done = 0
+    for row in rows:
+        if done >= MODEL_MAX_PLAYS:
+            break
+        try:
+            recipe = L10_STATS.get(row["Market"])
+            line = safe_float(row["Line"])
+            if not recipe or line is None or not model.supports(row["Sport"], row["Market"]):
+                continue
+            done += 1
+            league, teams = _l10_teams(row)
+            if not teams:
+                continue
+            aid = _l10_athlete(row, league, teams)
+            if not aid:
+                continue
+            games = []
+            for g in _l10_games(league, aid):
+                v = _l10_stat(g, recipe)
+                if v is None:
+                    continue
+                m = _minutes(g, row["Sport"])
+                if m is not None and m <= 0:
+                    continue                                  # DNP
+                games.append((v, m))
+            res = model.project(games, row["Sport"], row["Market"], line)
+            if not res:
+                continue
+            p = res["p_under"] if row["Side"].strip().lower() == "under" else res["p_over"]
+            o = parse_american(row["Odds"])
+            dec = 1 + o / 100 if o > 0 else 1 + 100 / abs(o)
+            row["Model Proj"] = f"{res['proj']:.1f}"
+            row["Model Prob %"] = f"{p * 100:.1f}"
+            row["Model Edge %"] = f"{(p * dec - 1) * 100:.2f}"
+            row["Model Games"] = str(res["games"])
+        except Exception as e:                                # never let the model break a scan
+            _l10_warn(("model", type(e).__name__), f"model error {type(e).__name__}: {e}")
+
+
+def _model_bit(r):
+    if not r.get("Model Prob %"):
+        return ""
+    side = "under" if r["Side"] == "Under" else "over"
+    edge = safe_float(r.get("Model Edge %"), 0)
+    return (f"🧮 **Model: {float(r['Model Prob %']):.0f}% {side}** (proj {r['Model Proj']}) • "
+            f"{'✅' if edge > 0 else '❌'} edge {edge:+.1f}%")
+
+
 def _l10_bit(r, long=False):
     if not r.get("L10 Hits"):
         return ""
@@ -835,7 +913,8 @@ def send_discord_digest(new_rows, run_ts):
         return (f"{emoji} **{r['Player']}** {_short_side(r)}\n"
                 f"**{_odds_pct(r['Odds'])} @ {r['Bookmaker']}** • **{r['Kelly Units']}u (${r['Bet Amount']})** • "
                 f"edge {float(r['Edge %']):.2f}% • {_method_word(r)}{_bet_link(r)}\n"
-                + (f"{_l10_bit(r, True)}\n" if r.get("L10 Hits") else "") +
+                + (f"{_l10_bit(r, True)}\n" if r.get("L10 Hits") else "")
+                + (f"{_model_bit(r)}\n" if r.get("Model Prob %") else "") +
                 f"{r['Game']} • 🕒 {fmt_start(r['Commence Time'])}" + (f" • also {also}" if also else ""))
 
     entries = []   # (text, is_play)
@@ -1073,6 +1152,10 @@ def run():
         add_l10(new_rows)
         n_l10 = sum(bool(r.get("L10 Hits")) for r in new_rows)
         print(f"📊 L10 hit rates found for {n_l10} of {sum(any(f(r) for _, f in STEAM_RULES) for r in new_rows)} rule plays")
+        add_model(new_rows)
+        n_mod = sum(bool(r.get("Model Prob %")) for r in new_rows)
+        n_sup = sum(model.supports(r["Sport"], r["Market"]) for r in new_rows)
+        print(f"🧮 Model projections for {n_mod} of {n_sup} supported plays ({len(new_rows)} new)")
     if new_rows or closes:
         rows.extend(new_rows)
         save_rows(rows)
