@@ -37,6 +37,7 @@ from common import (
     R5_BACKTEST_FROM, R5_BOOK, R5_MAX_ODDS, R5_MIN_ODDS, R5_START, meets_rule5,
     R3_BACKTEST_FROM, R3_MAX_EDGE, R3_MAX_ODDS, R3_MIN_EDGE, R3_MIN_ODDS, R3_START, meets_rule3, UNIT_SIZE, american_to_decimal, load_rows, match_name,
     normalize_name, parse_american, parse_iso, safe_float, save_rows, similarity,
+    PIN_SHADOW_FILE, withpin_view,
 )
 
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
@@ -552,6 +553,57 @@ def _model_calibration(rows):
     return _table(["Model", "Plays", "Model%", "Mkt%", "Won%"], out, [8, 6, 7, 6, 6])
 
 
+# ------------------------------------------------------------------ 📌 Pinnacle shadow test
+PIN_TEST_START = "2026-11-29"
+
+
+def _flat(rows):
+    """Flat 1u record / units / ROI / Novig CLV for a list of graded rows."""
+    g = [r for r in rows if r["Result"] in ("WIN", "LOSS", "PUSH")]
+    w = sum(r["Result"] == "WIN" for r in g)
+    l = sum(r["Result"] == "LOSS" for r in g)
+    u = 0.0
+    for r in g:
+        if r["Result"] == "WIN":
+            u += american_to_decimal(parse_american(r["Odds"])) - 1
+        elif r["Result"] == "LOSS":
+            u -= 1
+    nv = [x for x in (safe_float(r.get("Novig CLV %")) for r in g) if x is not None]
+    cv = [x for x in (safe_float(r.get("CLV %")) for r in g) if x is not None]
+    return [f"{w}-{l}", f"{u:+.2f}", f"{u / len(g) * 100:+.0f}%" if g else "—",
+            f"{sum(x > 0 for x in cv) / len(cv) * 100:.0f}%" if cv else "—",
+            f"{sum(nv) / len(nv):+.1f}" if nv else "—"]
+
+
+def _pin_split(main_rows, shadow_rows, rule):
+    """(kept, live_only, pin_only): rule plays in both worlds, only in the live (no-Pinnacle) world,
+    only in the with-Pinnacle world (from the log plus the shadow file)."""
+    kept, live_only, pin_only = [], [], []
+    for r in main_rows:
+        if (r.get("Pin Posted") or "") == "":
+            continue                               # logged before the test started
+        wv = withpin_view(r)
+        a, b = rule(r), bool(wv) and rule(wv)
+        if a and b:
+            kept.append(r)
+        elif a:
+            live_only.append(r)
+        elif b:
+            pin_only.append(r)
+    pin_only += [r for r in shadow_rows if rule(r)]
+    return kept, live_only, pin_only
+
+
+def _pin_table(main_rows, shadow_rows, rules):
+    out = []
+    for label, rule in rules:
+        kept, live_only, pin_only = _pin_split(main_rows, shadow_rows, rule)
+        out.append([label + " both"] + _flat(kept))
+        out.append(["  w/o Pin only"] + _flat(live_only))
+        out.append(["  w/ Pin only"] + _flat(pin_only))
+    return _table(["", "Rec", "Units", "ROI", "BeatCl", "NovCLV"], out, [14, 8, 7, 5, 7, 7])
+
+
 UNDERS_OVERLAPS = [
     ("+ Candidate", meets_candidate),   # plain-text labels: emoji break column alignment in code blocks
     ("+ Rule 3", meets_rule3),
@@ -574,7 +626,7 @@ def _unders_overlap_table(rows):
     return _table(["", "Rec", "Units", "ROI"], table, [13, 8, 7, 6])
 
 
-def build_report(batch, all_rows):
+def build_report(batch, all_rows, shadow_rows=None):
     """Returns {"fields": [...embed fields...], "text": plain-text version for the log}.
     Every number comes from the same graded rows; a reconciliation check at the end
     confirms each table adds back up to its totals."""
@@ -888,6 +940,16 @@ def build_report(batch, all_rows):
         fields.append({"name": "🧮 Model — calibration (Mkt% = scanner's fair price, same plays)",
                        "value": _model_calibration(graded)})
 
+    # 5g3) 📌 Pinnacle shadow test: live = Nov 25 weights (no Pinnacle); would Pinnacle at 3.0 do better?
+    pin_main = [r for r in graded if (r.get("Pin Posted") or "") and (r["Timestamp"] or "")[:10] >= PIN_TEST_START]
+    pin_shadow = [r for r in (shadow_rows or []) if r["Result"] in GRADED]
+    if pin_main or pin_shadow:
+        fields.append({"name": f"📌 Pinnacle test since {PIN_TEST_START[5:]} (flat 1u) — rule plays found "
+                               "with and without Pinnacle, only with it, only without it",
+                       "value": _pin_table(pin_main, pin_shadow,
+                                           [("Lucky", meets_lucky), ("Retail", meets_retail),
+                                            ("Calienta", meets_calienta), ("All plays", lambda r: True)])})
+
     # 5h) Closing line value — does beating the close still predict results? and each rule's rate
     clv_graded = [r for r in graded if r.get("Method") and safe_float(r.get("CLV %")) is not None]
     if clv_graded:
@@ -975,9 +1037,14 @@ def build_report(batch, all_rows):
             out += f"\n🟢 vs Novig close: beat {sum(x > 0 for x in nv) / len(nv) * 100:.0f}% of {len(nv)} • avg {sum(nv) / len(nv):+.2f}"
         return out
 
-    compact.append({"name": "🍀 Lucky Charm  ⬅ main focus",
-                    "value": "Sharp consensus • fd floor 2% • Over haircut • NBA/NHL/NFL windows (NHL ≤5h)\n"
-                             + _rule_section(meets_lucky, lc_all, lc_live, LUCKY_START, LUCKY_BACKTEST_FROM)})
+    lucky_val = ("Sharp consensus • fd floor 2% • Over haircut • NBA/NHL/NFL windows (NHL ≤5h)\n"
+                 + _rule_section(meets_lucky, lc_all, lc_live, LUCKY_START, LUCKY_BACKTEST_FROM))
+    if pin_main or pin_shadow:
+        _, lo, po = _pin_split(pin_main, pin_shadow, meets_lucky)
+        if po or lo:
+            a, b = _flat(po), _flat(lo)
+            lucky_val += f"\n📌 Only with Pinnacle {a[0]} ({a[1]}u) • only without {b[0]} ({b[1]}u)"
+    compact.append({"name": "🍀 Lucky Charm  ⬅ main focus", "value": lucky_val})
     rt_all = [r for r in graded if meets_retail(r) and (r["Timestamp"] or "")[:10] >= RETAIL_BACKTEST_FROM]
     rt_live = [r for r in rt_all if r["Timestamp"][:10] >= RETAIL_START]
     compact.append({"name": "⚡ Retail",
@@ -1036,28 +1103,7 @@ def send_report(report, n, regrade, title=None, full=False):
 
 
 # ------------------------------------------------------------------ main
-def run():
-    regrade = "--regrade" in sys.argv or os.environ.get("REGRADE") == "1"
-    report_only = "--report-only" in sys.argv or os.environ.get("REPORT_ONLY") == "1"
-    full = "--full" in sys.argv or os.environ.get("FULL_REPORT") == "1"
-    rows = load_rows()
-    if not rows:
-        print("No plays to grade.")
-        return
-
-    if report_only and not regrade:
-        # Post the current standings without grading or changing anything
-        pending = sum(r["Result"] == "PENDING" for r in rows)
-        send_report(build_report([], rows), 0, False,
-                    title=f"📊 EV Report (no grading run • {pending} pending)", full=full)
-        return
-
-    if regrade:
-        print("REGRADE: resetting all graded plays to PENDING")
-        for r in rows:
-            if r["Result"] in GRADED:
-                r["Result"], r["Net Units"], r["Actual"] = "PENDING", "0.00", ""
-
+def _grade_pending(rows, regrade):
     now = datetime.now(timezone.utc)
     batch = []
     for row in rows:
@@ -1092,12 +1138,49 @@ def run():
         row["Result"], row["Net Units"] = res, f"{net:.2f}"
         batch.append(row)
         print(f"Graded: {row['Player']} {side.upper()} {row['Line']} {row['Market']} -> {row['Actual']} ({res})")
+    return batch
+
+
+def run():
+    regrade = "--regrade" in sys.argv or os.environ.get("REGRADE") == "1"
+    report_only = "--report-only" in sys.argv or os.environ.get("REPORT_ONLY") == "1"
+    full = "--full" in sys.argv or os.environ.get("FULL_REPORT") == "1"
+    rows = load_rows()
+    if not rows:
+        print("No plays to grade.")
+        return
+
+    if report_only and not regrade:
+        # Post the current standings without grading or changing anything
+        pending = sum(r["Result"] == "PENDING" for r in rows)
+        send_report(build_report([], rows, load_rows(PIN_SHADOW_FILE)), 0, False,
+                    title=f"📊 EV Report (no grading run • {pending} pending)", full=full)
+        return
+
+    if regrade:
+        print("REGRADE: resetting all graded plays to PENDING")
+        for r in rows:
+            if r["Result"] in GRADED:
+                r["Result"], r["Net Units"], r["Actual"] = "PENDING", "0.00", ""
+
+    batch = _grade_pending(rows, regrade)
+    shadow = load_rows(PIN_SHADOW_FILE)
+    if shadow:
+        try:                                       # Pinnacle shadow plays: graded the same way, own file
+            if regrade:
+                for r in shadow:
+                    if r["Result"] in GRADED:
+                        r["Result"], r["Net Units"], r["Actual"] = "PENDING", "0.00", ""
+            if _grade_pending(shadow, regrade):
+                save_rows(shadow, PIN_SHADOW_FILE)
+        except Exception as e:
+            print(f"Pinnacle shadow grading error: {type(e).__name__}: {e}")
 
     if not batch:
         print("No pending plays were ready to grade.")
         return
     save_rows(rows)
-    send_report(build_report(batch, rows), len(batch), regrade, full=full)
+    send_report(build_report(batch, rows, shadow), len(batch), regrade, full=full)
 
 
 if __name__ == "__main__":
