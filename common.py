@@ -43,7 +43,12 @@ FIELDNAMES = [
     # shadow projection model (model.py): projected stat, win probability for the logged side,
     # edge at the logged odds, games used. Tracking only: never used to pick, stake or list a play.
     "Model Proj", "Model Prob %", "Model Edge %", "Model Games",
+    # Pinnacle shadow test (Nov 29): live fair price is back to the Nov 25 weights (no Pinnacle). These
+    # columns price the same play WITH Pinnacle at weight 3. "Pin Posted" = Y when Pinnacle had a line.
+    # WithPin Method is blank when the play wouldn't have qualified with Pinnacle. Tracking only.
+    "Pin Posted", "WithPin Method", "WithPin Prob %", "WithPin Edge %", "WithPin Cons Edge %", "WithPin Fair Books",
 ]
+PIN_SHADOW_FILE = "pinnacle_shadow.csv"   # plays that ONLY qualify with Pinnacle (never logged, never on the bet list)
 GRADED = {"WIN", "LOSS", "PUSH", "VOID"}
 
 # ---------------------------------------------------------------- betting rule
@@ -754,3 +759,21 @@ def play_key(game, market, player, side, line):
         str(side).strip().lower(),
         line_s,
     )
+
+
+# ---------------------------------------------------------------- Pinnacle shadow test
+def withpin_view(row):
+    """The row as the scanner would have logged it WITH Pinnacle in the fair price, for running the rule
+    checks in that world. Returns the row itself when Pinnacle didn't post (same in both worlds), or None
+    when the play wouldn't have been logged with Pinnacle."""
+    if (row.get("Pin Posted") or "").strip() != "Y":
+        return row
+    if not (row.get("WithPin Method") or "").strip():
+        return None
+    v = dict(row)
+    v["Method"] = row["WithPin Method"]
+    v["True Prob %"] = row.get("WithPin Prob %", "")
+    v["Edge %"] = row.get("WithPin Edge %", "")
+    v["Cons Edge %"] = row.get("WithPin Cons Edge %", "")
+    v["Fair Books"] = row.get("WithPin Fair Books", "")
+    return v
