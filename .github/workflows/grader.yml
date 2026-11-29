@@ -52,6 +52,7 @@ jobs:
 
           if [ -f ev_plays_log.csv ]; then
             git add ev_plays_log.csv
+            [ -f pinnacle_shadow.csv ] && git add pinnacle_shadow.csv
             if ! git diff --quiet --cached; then
               git commit -m "Auto-grade settled EV plays"
               git pull origin main --rebase
