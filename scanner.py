@@ -364,7 +364,7 @@ def find_edges(lines):
     return out
 
 
-STEAM_RULES = [("🍀", meets_lucky), ("⚡", meets_retail), ("🚒", meets_calienta), ("🏀", meets_pj), ("🇺🇸", meets_merica)]
+STEAM_RULES = [("🍀", meets_lucky), ("⚡", meets_retail), ("🚒", meets_calienta), ("🏀", meets_pj)]
 STEAM_ALERTS = []   # filled during the scan, posted to Discord at the end
 
 
@@ -945,7 +945,7 @@ def send_discord_digest(new_rows, run_ts):
     focus = sorted([r for r in new_rows if meets_lucky(r)], key=lambda r: -float(r["Edge %"]))
     retail = sorted([r for r in new_rows if not meets_lucky(r) and meets_retail(r)], key=lambda r: -float(r["Edge %"]))
     rest = [r for r in new_rows if not meets_lucky(r) and not meets_retail(r)]
-    tag_rules = [("⚡", meets_retail), ("🚒", meets_calienta), ("🏀", meets_pj), ("🇺🇸", meets_merica)]
+    tag_rules = [("⚡", meets_retail), ("🚒", meets_calienta), ("🏀", meets_pj)]
     n_focus, n_retail = len(focus), len(retail)
 
     def detail(r, emoji):
