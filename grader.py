@@ -524,6 +524,35 @@ def _study_table(rows, groups):
     return _table(["", "Agree", "ROI", "Disagree", "ROI"], out, [12, 8, 7, 9, 7])
 
 
+# ------------------------------------------------------------------ 🧮 model probability (shadow)
+def _model_rows(rows):
+    return [r for r in rows if safe_float(r.get("Model Prob %")) is not None]
+
+
+def _model_split(rows):
+    """(agree bucket, disagree bucket): model edge > 0 at the logged odds vs not."""
+    m = _model_rows(rows)
+    return (_bucket([r for r in m if safe_float(r.get("Model Edge %"), -99) > 0]),
+            _bucket([r for r in m if safe_float(r.get("Model Edge %"), -99) <= 0]))
+
+
+def _model_calibration(rows):
+    """Model Prob % buckets: plays, predicted win %, actual win %, plus the scanner's own True Prob %."""
+    wl = [r for r in _model_rows(rows) if r["Result"] in ("WIN", "LOSS")]
+    bins = [(0, 45), (45, 50), (50, 55), (55, 60), (60, 101)]
+    out = []
+    for lo, hi in bins + [(0, 101)]:
+        sub = [r for r in wl if lo <= safe_float(r["Model Prob %"]) < hi]
+        if not sub:
+            continue
+        act = sum(r["Result"] == "WIN" for r in sub) / len(sub) * 100
+        mod = sum(safe_float(r["Model Prob %"]) for r in sub) / len(sub)
+        mkt = [safe_float(r.get("True Prob %")) for r in sub if safe_float(r.get("True Prob %")) is not None]
+        label = "All" if (lo, hi) == (0, 101) else (f"<{hi}%" if lo == 0 else f"{lo}%+" if hi > 100 else f"{lo}-{hi}%")
+        out.append([label, str(len(sub)), f"{mod:.1f}", f"{sum(mkt) / len(mkt):.1f}" if mkt else "-", f"{act:.1f}"])
+    return _table(["Model", "Plays", "Model%", "Mkt%", "Won%"], out, [8, 6, 7, 6, 6])
+
+
 UNDERS_OVERLAPS = [
     ("+ Candidate", meets_candidate),   # plain-text labels: emoji break column alignment in code blocks
     ("+ Rule 3", meets_rule3),
@@ -870,6 +899,19 @@ def build_report(batch, all_rows):
         if lines:
             fields.append({"name": "🔬 Study weights — closing line", "value": "```\n" + "\n".join(lines) + "\n```"})
 
+    # 5g2) 🧮 Model probability: is it calibrated, and do plays it agrees with do better?
+    mrows = _model_rows(graded)
+    if mrows:
+        groups = [("All plays", lambda r: True), ("Lucky", meets_lucky), ("Retail", meets_retail)]
+        tbl = []
+        for label, f in groups:
+            a, d = _model_split([r for r in graded if f(r)])
+            tbl.append([label, _rec(a), _roi(a), _rec(d), _roi(d)])
+        fields.append({"name": "🧮 Model — agree (model edge > 0) vs disagree",
+                       "value": _table(["", "Agree", "ROI", "Disagree", "ROI"], tbl, [10, 9, 7, 9, 7])})
+        fields.append({"name": "🧮 Model — calibration (Mkt% = scanner's fair price, same plays)",
+                       "value": _model_calibration(graded)})
+
     # 5h) Closing line value — does beating the close still predict results? and each rule's rate
     clv_graded = [r for r in graded if r.get("Method") and safe_float(r.get("CLV %")) is not None]
     if clv_graded:
@@ -949,6 +991,9 @@ def build_report(batch, all_rows):
         if v:
             out += (f"\n📏 Beat the close since {start[5:]}: {sum(x > 0 for x in v) / len(v) * 100:.0f}% "
                     f"of {len(v)} • avg CLV {sum(v) / len(v):+.2f}")
+        ma, md = _model_split(live_rows)
+        if ma["W"] + ma["L"] + md["W"] + md["L"]:
+            out += f"\n🧮 Model agrees {_rec(ma)} ({_roi(ma)}) • disagrees {_rec(md)} ({_roi(md)})"
         nv = [x for x in (safe_float(r.get("Novig CLV %")) for r in live_rows) if x is not None]
         if nv:
             out += f"\n🟢 vs Novig close: beat {sum(x > 0 for x in nv) / len(nv) * 100:.0f}% of {len(nv)} • avg {sum(nv) / len(nv):+.2f}"
