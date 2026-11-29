@@ -12,6 +12,7 @@ the grader can report CLV.
 """
 import csv
 import os
+import json
 import re
 import time
 from collections import defaultdict
@@ -24,7 +25,7 @@ import model
 from common import (
     CT, UNIT_SIZE, american_to_decimal, american_to_prob, fmt_american,
     load_rows, match_name, STUDY_AGREE_EDGE, meets_gemini, meets_pj, meets_merica, meets_retail, CAL_MIN_EDGE, calibrated_prob_edge, fit_calibration, meets_lucky, meets_wtf, meets_calienta, meets_candidate, meets_chaching, meets_dogs, meets_rule, meets_hope, meets_rule3, meets_rule5, meets_unders, normalize_name, parse_american, parse_iso,
-    play_key, prob_to_american, safe_float, save_rows, PIN_SHADOW_FILE,
+    play_key, prob_to_american, safe_float, save_rows, PIN_SHADOW_FILE, meets_chase,
 )
 
 API_KEY = os.environ.get("ODDS_API_KEY")
@@ -368,7 +369,7 @@ def find_edges(lines):
                     "study_p": st[0] if st else None, "study_used": st[1] if st else [],
                     "link": (q.get("links") or {}).get(side),
                     "sids": (q.get("sids") or {}).get(side) or "",
-                    "m_key": m_key, "player": player, "raw": q["raw"], "pt": pt,
+                    "m_key": m_key, "player": player, "raw": q["raw"], "pt": pt, "bkey": bkey,
                     "side": side, "book": q["title"], "price": price, "dec": dec,
                     "p": p, "edge": edge, "used": used, "method": method,
                     "fd_p": fd_p, "fd_edge": fd_edge, "cons_p": cons_p, "cons_edge": cons_edge,
@@ -376,6 +377,112 @@ def find_edges(lines):
                     "np_cons_edge": np_cons_edge, "np_used": np_used,
                 })
     return out
+
+
+# ------------------------------------------------------------------ 🏃 Chase alert
+# FanDuel's line moved since the previous scan, Novig moved the same way (confirmed), and a retail book
+# (DraftKings / BetMGM / Caesars) still hasn't moved: its old price is now stale. Only plays that already
+# qualify to be logged get tagged; the tag never changes what is logged or staked.
+CHASE_FILE = "chase_state.json"
+CHASE_BOOKS = {"draftkings", "betmgm", "williamhill_us"}
+CHASE_FD_MOVE = 0.03         # FanDuel's devigged win % for the side moved up >= 3 pts since the last scan
+CHASE_CONFIRM_MOVE = 0.01    # Novig's devigged win % moved up >= 1 pt the same way -> "confirmed"
+CHASE_BOOK_STALE = 0.01      # the bet book's implied win % rose < 1 pt -> still stale
+CHASE_MAX_GAP_MIN = 75       # only compare with a snapshot this recent
+CHASE_KEEP_HOURS = 8         # drop saved snapshots older than this
+
+
+def load_chase_state():
+    try:
+        with open(CHASE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_chase_state(old, new, now_utc):
+    """Keep this scan's snapshots plus recent older ones (events not scanned this time)."""
+    keep = dict(new)
+    for ev_id, snap in old.items():
+        t = parse_iso(snap.get("t"))
+        if ev_id not in keep and t and now_utc - t <= timedelta(hours=CHASE_KEEP_HOURS):
+            keep[ev_id] = snap
+    with open(CHASE_FILE, "w", encoding="utf-8") as f:
+        json.dump(keep, f, separators=(",", ":"))
+
+
+def _over_fair(q):
+    if q and q["fresh"] and "Over" in q and "Under" in q:
+        return devigged(q, "Over")
+    return None
+
+
+def chase_snapshot(lines):
+    """{"market|player|point": {"fd": FD fair Over, "nv": Novig fair Over, "fdp": [o, u], "b": {book: [o, u]}}}"""
+    snap = {}
+    for (m_key, player, pt), quotes in lines.items():
+        fq = quotes.get("fanduel")
+        fd = _over_fair(fq)
+        if fd is None:
+            continue
+        books = {b: [quotes[b].get("Over"), quotes[b].get("Under")] for b in CHASE_BOOKS
+                 if b in quotes and quotes[b]["fresh"]}
+        if not books:
+            continue
+        snap[f"{m_key}|{player}|{pt:g}"] = {"fd": round(fd, 5), "nv": _over_fair(quotes.get("novig")),
+                                            "fdp": [fq.get("Over"), fq.get("Under")], "b": books}
+    return snap
+
+
+def detect_chase(prev, lines, now_utc):
+    """{(m_key, player, pt, side, book_key): info} for lines where FanDuel moved and a retail book didn't."""
+    out = {}
+    if not prev:
+        return out
+    t = parse_iso(prev.get("t"))
+    if t is None or now_utc - t > timedelta(minutes=CHASE_MAX_GAP_MIN):
+        return out
+    old = prev.get("lines") or {}
+    for (m_key, player, pt), quotes in lines.items():
+        p = old.get(f"{m_key}|{player}|{pt:g}")
+        fd_now = _over_fair(quotes.get("fanduel"))
+        if not p or fd_now is None or p.get("fd") is None:
+            continue
+        nv_now, nv_prev = _over_fair(quotes.get("novig")), p.get("nv")
+        for i, side in enumerate(("Over", "Under")):
+            sign = 1 if side == "Over" else -1
+            fd_move = (fd_now - p["fd"]) * sign
+            if fd_move < CHASE_FD_MOVE:
+                continue
+            nv_move = (nv_now - nv_prev) * sign if nv_now is not None and nv_prev is not None else None
+            for bkey in CHASE_BOOKS:
+                q, pb = quotes.get(bkey), (p.get("b") or {}).get(bkey)
+                if not q or not q["fresh"] or side not in q or not pb or pb[i] is None:
+                    continue
+                book_move = american_to_prob(q[side]) - american_to_prob(pb[i])
+                if book_move >= CHASE_BOOK_STALE:
+                    continue
+                out[(m_key, player, pt, side, bkey)] = {
+                    "fd_move": fd_move, "nv_move": nv_move, "book_move": book_move,
+                    "confirmed": nv_move is not None and nv_move >= CHASE_CONFIRM_MOVE,
+                    "fd_from": p["fdp"][i], "fd_to": (quotes["fanduel"] or {}).get(side),
+                    "bk_from": pb[i], "bk_to": q[side], "mins": int((now_utc - t).total_seconds() // 60),
+                }
+    return out
+
+
+def _chase_fields(info):
+    if not info:
+        return {}
+    detail = (f"FD {fmt_american(info['fd_from'])}→{fmt_american(info['fd_to'])} "
+              f"• book {fmt_american(info['bk_from'])}→{fmt_american(info['bk_to'])} • {info['mins']}m")
+    return {
+        "Chase": "confirmed" if info["confirmed"] else "unconfirmed",
+        "Chase Detail": detail,
+        "FD Move Pts": f"{info['fd_move'] * 100:.1f}",
+        "Novig Move Pts": f"{info['nv_move'] * 100:.1f}" if info["nv_move"] is not None else "",
+        "Book Move Pts": f"{info['book_move'] * 100:.1f}",
+    }
 
 
 def _pick_method(cons_p, cons_edge, fd_p, fd_edge):
@@ -989,15 +1096,19 @@ def send_discord_digest(new_rows, run_ts):
     retail = sorted([r for r in new_rows if not meets_lucky(r) and meets_retail(r)], key=lambda r: -float(r["Edge %"]))
     cal = sorted([r for r in new_rows if not meets_lucky(r) and not meets_retail(r) and meets_calienta(r)],
                  key=lambda r: -float(r["Edge %"]))
-    rest = [r for r in new_rows if not meets_lucky(r) and not meets_retail(r) and not meets_calienta(r)]
-    tag_rules = [("⚡", meets_retail), ("🚒", meets_calienta), ("🏀", meets_pj)]
-    n_focus, n_retail, n_cal = len(focus), len(retail), len(cal)
+    shown = lambda r: meets_lucky(r) or meets_retail(r) or meets_calienta(r)
+    chase = sorted([r for r in new_rows if not shown(r) and meets_chase(r)], key=lambda r: -float(r["Edge %"]))
+    rest = [r for r in new_rows if not shown(r) and not meets_chase(r)]
+    tag_rules = [("⚡", meets_retail), ("🚒", meets_calienta), ("🏃", meets_chase), ("🏀", meets_pj)]
+    n_focus, n_retail, n_cal, n_chase = len(focus), len(retail), len(cal), len(chase)
 
     def detail(r, emoji):
         also = "".join(e for e, f in tag_rules if e != emoji and f(r))
         return (f"{emoji} **{r['Player']}** {_short_side(r)}\n"
                 f"**{_odds_pct(r['Odds'])} @ {r['Bookmaker']}** • **{r['Kelly Units']}u (${r['Bet Amount']})** • "
                 f"edge {float(r['Edge %']):.2f}% • {_method_word(r)}{_bet_link(r)}\n"
+                + (f"🏃 {r['Chase Detail']}" + ("" if meets_chase(r) else " (Novig didn't confirm)") + "\n"
+                   if r.get("Chase") else "")
                 + (f"{_l10_bit(r, True)}" + (f" • {_model_bit(r)}" if r.get("Model Proj") else "") + "\n"
                    if r.get("L10 Hits") else (f"{_model_bit(r)}\n" if r.get("Model Proj") else "")) +
                 f"{r['Game']} • 🕒 {fmt_start(r['Commence Time'])}" + (f" • also {also}" if also else ""))
@@ -1014,8 +1125,11 @@ def send_discord_digest(new_rows, run_ts):
     if cal:
         entries.append((f"**🚒 CALIENTA — {n_cal} play{'s' if n_cal != 1 else ''}**", False))
         entries += [(detail(r, "🚒"), True) for r in cal]
+    if chase:
+        entries.append((f"**🏃 CHASE — {n_chase} play{'s' if n_chase != 1 else ''}** (FanDuel + Novig moved, book didn't)", False))
+        entries += [(detail(r, "🏃"), True) for r in chase]
     if rest:
-        tags = " • ".join(f"{e} {sum(f(r) for r in rest)}" for e, f in tag_rules[2:] if any(f(r) for r in rest))
+        tags = " • ".join(f"{e} {sum(f(r) for r in rest)}" for e, f in tag_rules[3:] if any(f(r) for r in rest))
         entries.append((f"· {len(rest)} other play{'s' if len(rest) != 1 else ''} logged, not on the bet list"
                         + (f" ({tags})" if tags else ""), False))
 
@@ -1036,7 +1150,8 @@ def send_discord_digest(new_rows, run_ts):
         pages.append(cur)
 
     total = len(new_rows)
-    title_base = f"🍀 {n_focus} Lucky • ⚡ {n_retail} Retail • 🚒 {n_cal} Calienta / {total} logged"
+    title_base = (f"🍀 {n_focus} Lucky • ⚡ {n_retail} Retail • 🚒 {n_cal} Calienta"
+                  + (f" • 🏃 {n_chase} Chase" if n_chase else "") + f" / {total} logged")
     first = 1
     for i, page in enumerate(pages):
         body = ""
@@ -1048,9 +1163,9 @@ def send_discord_digest(new_rows, run_ts):
         embed = {
             "title": title_base + part,
             "description": (header if i == 0 else "") + body,
-            "color": 0x2ECC71 if n_focus else (0xF1C40F if n_retail else (0xE67E22 if n_cal else 0x808080)),
+            "color": 0x2ECC71 if n_focus else (0xF1C40F if n_retail else (0xE67E22 if n_cal else (0x3498DB if n_chase else 0x808080))),
             # green Lucky, yellow Retail, orange Calienta
-            "footer": {"text": (f"Plays {first}–{last} of {n_focus + n_retail + n_cal} bet-list plays • " if n_plays else "") + f"Scanned {run_ts} CT"},
+            "footer": {"text": (f"Plays {first}–{last} of {n_focus + n_retail + n_cal + n_chase} bet-list plays • " if n_plays else "") + f"Scanned {run_ts} CT"},
         }
         first = last + 1 if n_plays else first
         try:
@@ -1141,6 +1256,7 @@ def run():
         if r["Result"] == "PENDING" and r["Event ID"]:
             pending_by_event[r["Event ID"]].append(r)
 
+    chase_state, chase_next = load_chase_state(), {}
     shadow_rows = load_rows(PIN_SHADOW_FILE)          # Pinnacle shadow test: plays only a no-Pinnacle fair price finds
     shadow_seen = {play_key(r["Game"], r["Market"], r["Player"], r["Side"], r["Line"]) for r in shadow_rows}
     shadow_new = []
@@ -1193,6 +1309,12 @@ def run():
             update_closing_lines(shadow_pending.get(ev["id"], []), lines)
 
             found = find_edges(lines)
+            try:                                      # 🏃 Chase: FanDuel moved since last scan, retail book didn't
+                chase = detect_chase(chase_state.get(ev["id"]), lines, now_utc)
+                chase_next[ev["id"]] = {"t": now_utc.isoformat(), "lines": chase_snapshot(lines)}
+            except Exception as e:
+                print(f"  chase error {type(e).__name__}: {e}")
+                chase = {}
             candidates = sorted([c for c in found if c["real"]], key=lambda c: c["edge"], reverse=True)
             edges_found += len(candidates)
             for c in candidates:
@@ -1237,6 +1359,7 @@ def run():
                     "Bet Link": c.get("link") or "",
                     "Bet Sids": c.get("sids") or "",
                     **_withpin_fields(c),
+                    **_chase_fields(chase.get((c["m_key"], c["player"], c["pt"], c["side"], c["bkey"]))),
                     "_fair": " | ".join(x for x in (
                         f"FD {prob_to_american(c['fd_p'])}" if c["fd_p"] is not None else "",
                         f"Cons {prob_to_american(c['cons_p'])} ({len(c['used'])} bks)" if c["cons_p"] is not None else "",
@@ -1288,6 +1411,13 @@ def run():
     if new_rows or closes:
         rows.extend(new_rows)
         save_rows(rows)
+    try:
+        save_chase_state(chase_state, chase_next, now_utc)
+        n_ch = sum(bool(r.get("Chase")) for r in new_rows)
+        n_cc = sum(r.get("Chase") == "confirmed" for r in new_rows)
+        print(f"🏃 Chase: {n_ch} new plays where FanDuel moved and the bet book didn't ({n_cc} confirmed by Novig)")
+    except Exception as e:
+        print(f"Chase state error: {type(e).__name__}: {e}")
     try:                                          # Pinnacle shadow file (never blocks the real log)
         shadow_rows.extend(shadow_new)
         if shadow_rows:
