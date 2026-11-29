@@ -47,6 +47,9 @@ FIELDNAMES = [
     # columns price the same play WITH Pinnacle at weight 3. "Pin Posted" = Y when Pinnacle had a line.
     # WithPin Method is blank when the play wouldn't have qualified with Pinnacle. Tracking only.
     "Pin Posted", "WithPin Method", "WithPin Prob %", "WithPin Edge %", "WithPin Cons Edge %", "WithPin Fair Books",
+    # 🏃 Chase (Nov 29): FanDuel moved >= 3 pts since the last scan and the bet book (DK/MGM/Caesars) didn't.
+    # Chase = confirmed (Novig moved >= 1 pt the same way) / unconfirmed. Moves are in win-% points.
+    "Chase", "Chase Detail", "FD Move Pts", "Novig Move Pts", "Book Move Pts",
 ]
 PIN_SHADOW_FILE = "pinnacle_shadow.csv"   # plays that ONLY qualify with Pinnacle (never logged, never on the bet list)
 GRADED = {"WIN", "LOSS", "PUSH", "VOID"}
@@ -777,3 +780,12 @@ def withpin_view(row):
     v["Cons Edge %"] = row.get("WithPin Cons Edge %", "")
     v["Fair Books"] = row.get("WithPin Fair Books", "")
     return v
+
+
+# ---------------------------------------------------------------- 🏃 Chase
+CHASE_START = "2026-11-30"
+
+
+def meets_chase(row):
+    """FanDuel moved, Novig confirmed, and the retail bet book was still on its old price."""
+    return (row.get("Chase") or "") == "confirmed"
