@@ -24,7 +24,7 @@ import model
 from common import (
     CT, UNIT_SIZE, american_to_decimal, american_to_prob, fmt_american,
     load_rows, match_name, STUDY_AGREE_EDGE, meets_gemini, meets_pj, meets_merica, meets_retail, CAL_MIN_EDGE, calibrated_prob_edge, fit_calibration, meets_lucky, meets_wtf, meets_calienta, meets_candidate, meets_chaching, meets_dogs, meets_rule, meets_hope, meets_rule3, meets_rule5, meets_unders, normalize_name, parse_american, parse_iso,
-    play_key, prob_to_american, safe_float, save_rows,
+    play_key, prob_to_american, safe_float, save_rows, PIN_SHADOW_FILE,
 )
 
 API_KEY = os.environ.get("ODDS_API_KEY")
@@ -37,17 +37,20 @@ BASE_URL = "https://api.the-odds-api.com/v4"
 BOOK_WEIGHTS = {
     "novig": 3.0,
     "fanduel": 2.5,
-    "pinnacle": 3.0,        # reference only (added Nov 26; may not post props through the Odds API)
+    "pinnacle": 0.0,        # Nov 29: back to the Nov 25 fair price (0 = fetched and tracked, not in the fair price)
     "draftkings": 1.0,
     "betmgm": 0.75,
-    "williamhill_us": 0.75, # Caesars. The Odds API key is "williamhill_us": "caesars" never returned prices
+    "williamhill_us": 0.0,  # Caesars: bettable, but 0 in the fair price (on Nov 25 Caesars never posted, so it never counted)
     "espnbet": 0.75,        # theScore Bet: reference only (account limited)
-    "fanatics": 0.5,        # reference only (account limited)
+    "fanatics": 0.0,        # tracked only (account limited; almost never posts props)
 }
 # Books a play can be logged at. Reference-only books still shape the fair price, but a play is
 # never logged at them; when one has the best price, the next-best bettable book gets the play.
 BETTABLE_BOOKS = {"novig", "fanduel", "draftkings", "betmgm", "williamhill_us"}
-SCANNER_VERSION = "2026-11-29"   # model probability added (shadow); Novig/BetMGM bet links
+# Pinnacle shadow test: the fair price Pinnacle would give at this weight, logged next to each play
+PIN_TEST_WEIGHT = 3.0
+PIN_TEST_WEIGHTS = {**BOOK_WEIGHTS, "pinnacle": PIN_TEST_WEIGHT}
+SCANNER_VERSION = "2026-11-29"   # model (shadow), Pinnacle shadow test, Novig/BetMGM links, Calienta in digest
 ANCHOR_BOOKS = {"novig", "fanduel"}
 
 # Shadow "study" weights from the published player-prop study. Only books we already pull are
@@ -212,17 +215,19 @@ def anchors_ok(quotes):
     return True
 
 
-def fair_prob(quotes, side, exclude=None):
-    """Weighted devigged fair probability for `side`, excluding one book.
+def fair_prob(quotes, side, exclude=None, weights=None):
+    """Weighted devigged fair probability for `side`, excluding one book. Books weighted 0 are left out
+    entirely. `weights` overrides BOOK_WEIGHTS (used by the Pinnacle shadow test).
     Returns (prob, [book titles used]) or None if the line isn't trustworthy."""
+    weights = weights or BOOK_WEIGHTS
     acc = total_w = 0.0
     used, anchors = [], {}
     for bkey, q in quotes.items():
-        if bkey == exclude or not q["fresh"] or "Over" not in q or "Under" not in q:
+        w = weights.get(bkey, 0.5)
+        if w <= 0 or bkey == exclude or not q["fresh"] or "Over" not in q or "Under" not in q:
             continue
         po, pu = devig_power(american_to_prob(q["Over"]), american_to_prob(q["Under"]))
         p = po if side == "Over" else pu
-        w = BOOK_WEIGHTS.get(bkey, 0.5)
         acc += w * p
         total_w += w
         used.append(q["title"])
@@ -338,18 +343,25 @@ def find_edges(lines):
                     if fd_p is not None:
                         fd_edge = fd_p * dec - 1
 
-                cons_ok = cons_edge is not None and MIN_EDGE <= cons_edge <= MAX_EDGE
-                fd_ok = fd_edge is not None and MIN_EDGE <= fd_edge <= MAX_EDGE
-                if not (cons_ok or fd_ok):
+                # Pinnacle shadow: the same consensus WITH Pinnacle at PIN_TEST_WEIGHT (tracking only)
+                pq = quotes.get("pinnacle")
+                pin_in = bool(pq and pq["fresh"] and "Over" in pq and "Under" in pq)
+                np_cons_p = np_cons_edge = None
+                np_used = used
+                if pin_in and cons_allowed:
+                    np_used = []
+                    fpn = fair_prob(quotes, side, exclude=bkey, weights=PIN_TEST_WEIGHTS)
+                    if fpn:
+                        np_cons_p, np_used = fpn
+                        np_cons_edge = np_cons_p * dec - 1
+                elif not pin_in:
+                    np_cons_p, np_cons_edge = cons_p, cons_edge
+                np_pick = _pick_method(np_cons_p, np_cons_edge, fd_p, fd_edge)
+
+                pick = _pick_method(cons_p, cons_edge, fd_p, fd_edge)
+                if pick is None and not (pin_in and np_pick):
                     continue
-                if cons_ok and fd_ok:
-                    method = "both"
-                    # stake on the more conservative of the two estimates
-                    p, edge = (cons_p, cons_edge) if cons_edge <= fd_edge else (fd_p, fd_edge)
-                elif fd_ok:
-                    method, p, edge = "fd", fd_p, fd_edge
-                else:
-                    method, p, edge = "consensus", cons_p, cons_edge
+                method, p, edge = pick or (None, None, None)
 
                 st = study_fair(quotes, side, exclude=bkey)   # shadow only; doesn't affect selection
                 out.append({
@@ -360,8 +372,39 @@ def find_edges(lines):
                     "side": side, "book": q["title"], "price": price, "dec": dec,
                     "p": p, "edge": edge, "used": used, "method": method,
                     "fd_p": fd_p, "fd_edge": fd_edge, "cons_p": cons_p, "cons_edge": cons_edge,
+                    "real": pick is not None, "pin_in": pin_in, "np_pick": np_pick,
+                    "np_cons_edge": np_cons_edge, "np_used": np_used,
                 })
     return out
+
+
+def _pick_method(cons_p, cons_edge, fd_p, fd_edge):
+    """(method, prob, edge) under the logging thresholds, or None if neither method qualifies."""
+    cons_ok = cons_edge is not None and MIN_EDGE <= cons_edge <= MAX_EDGE
+    fd_ok = fd_edge is not None and MIN_EDGE <= fd_edge <= MAX_EDGE
+    if cons_ok and fd_ok:
+        # stake on the more conservative of the two estimates
+        return ("both",) + ((cons_p, cons_edge) if cons_edge <= fd_edge else (fd_p, fd_edge))
+    if fd_ok:
+        return "fd", fd_p, fd_edge
+    if cons_ok:
+        return "consensus", cons_p, cons_edge
+    return None
+
+
+def _withpin_fields(c):
+    """Log columns for the Pinnacle shadow test (the play priced with Pinnacle in the fair price)."""
+    if not c["pin_in"]:
+        return {"Pin Posted": "N"}
+    np = c["np_pick"]
+    return {
+        "Pin Posted": "Y",
+        "WithPin Method": np[0] if np else "",
+        "WithPin Prob %": f"{np[1] * 100:.1f}" if np else "",
+        "WithPin Edge %": f"{np[2] * 100:.2f}" if np else "",
+        "WithPin Cons Edge %": f"{c['np_cons_edge'] * 100:.2f}" if c["np_cons_edge"] is not None else "",
+        "WithPin Fair Books": ", ".join(c["np_used"]),
+    }
 
 
 STEAM_RULES = [("🍀", meets_lucky), ("⚡", meets_retail), ("🚒", meets_calienta), ("🏀", meets_pj)]
@@ -1098,6 +1141,14 @@ def run():
         if r["Result"] == "PENDING" and r["Event ID"]:
             pending_by_event[r["Event ID"]].append(r)
 
+    shadow_rows = load_rows(PIN_SHADOW_FILE)          # Pinnacle shadow test: plays only a no-Pinnacle fair price finds
+    shadow_seen = {play_key(r["Game"], r["Market"], r["Player"], r["Side"], r["Line"]) for r in shadow_rows}
+    shadow_new = []
+    shadow_pending = defaultdict(list)
+    for r in shadow_rows:
+        if r["Result"] == "PENDING" and r["Event ID"]:
+            shadow_pending[r["Event ID"]].append(r)
+
     now_utc = datetime.now(timezone.utc)
     now_ct = now_utc.astimezone(CT)
     end_utc = now_utc + timedelta(hours=LOOKAHEAD_HOURS)
@@ -1139,8 +1190,10 @@ def run():
                 continue
             lines = build_lines(data, datetime.now(timezone.utc))
             closes += update_closing_lines(pending_by_event.get(ev["id"], []), lines)
+            update_closing_lines(shadow_pending.get(ev["id"], []), lines)
 
-            candidates = sorted(find_edges(lines), key=lambda c: c["edge"], reverse=True)
+            found = find_edges(lines)
+            candidates = sorted([c for c in found if c["real"]], key=lambda c: c["edge"], reverse=True)
             edges_found += len(candidates)
             for c in candidates:
                 market = format_market_name(c["m_key"])
@@ -1183,6 +1236,7 @@ def run():
                     "_link": c.get("link") or "",
                     "Bet Link": c.get("link") or "",
                     "Bet Sids": c.get("sids") or "",
+                    **_withpin_fields(c),
                     "_fair": " | ".join(x for x in (
                         f"FD {prob_to_american(c['fd_p'])}" if c["fd_p"] is not None else "",
                         f"Cons {prob_to_american(c['cons_p'])} ({len(c['used'])} bks)" if c["cons_p"] is not None else "",
@@ -1193,6 +1247,35 @@ def run():
                 row["Cal Edge %"] = f"{ce:.2f}" if ce is not None else ""
                 new_rows.append(row)
                 print(f"  + [{c['method']}] {row['Edge %']}% {row['Player']} {row['Side']} {row['Line']} {market} {row['Odds']} @ {row['Bookmaker']}")
+
+            # Pinnacle shadow: plays that qualify only with Pinnacle in the fair price. Logged to their own file,
+            # never to the play log, Discord or the bet list. Same one-play-per-player / no-repeat checks.
+            for c in sorted([c for c in found if not c["real"]], key=lambda c: c["np_pick"][2], reverse=True):
+                market = format_market_name(c["m_key"])
+                key = play_key(game, market, c["player"], c["side"], c["pt"])
+                ek = (game.lower(), normalize_name(c["player"]))
+                if key in seen or key in shadow_seen or (ONE_PLAY_PER_PLAYER and ek in players_logged):
+                    continue
+                method, p, edge = c["np_pick"]
+                units = min(kelly_units(p, c["dec"]), MAX_UNITS_PER_PLAY)
+                if units < MIN_UNITS:
+                    continue
+                shadow_seen.add(key)
+                shadow_new.append({
+                    "Timestamp": run_ts, "Sport": sport, "Event ID": ev["id"],
+                    "Commence Time": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "Game": game, "Market": market, "Player": c["player"],
+                    "Side": c["side"], "Line": f"{c['pt']:g}", "Bookmaker": c["book"],
+                    "Odds": fmt_american(c["price"]),
+                    "True Prob %": f"{p * 100:.1f}", "Edge %": f"{edge * 100:.2f}",
+                    "Kelly Units": f"{units:.2f}", "Bet Amount": f"{units * UNIT_SIZE:.2f}",
+                    "Fair Books": ", ".join(c["np_used"]) or "FanDuel",
+                    "Result": "PENDING", "Net Units": "0.00", "Method": method,
+                    "FD Edge %": f"{c['fd_edge'] * 100:.2f}" if c["fd_edge"] is not None else "",
+                    "Cons Edge %": f"{c['np_cons_edge'] * 100:.2f}" if c["np_cons_edge"] is not None else "",
+                    "Study Edge %": f"{(c['study_p'] * c['dec'] - 1) * 100:.2f}" if c["study_p"] is not None else "",
+                    "Scanner Version": SCANNER_VERSION, "Pin Posted": "Y",
+                })
 
     if new_rows:
         add_l10(new_rows)
@@ -1205,6 +1288,16 @@ def run():
     if new_rows or closes:
         rows.extend(new_rows)
         save_rows(rows)
+    try:                                          # Pinnacle shadow file (never blocks the real log)
+        shadow_rows.extend(shadow_new)
+        if shadow_rows:
+            save_rows(shadow_rows, PIN_SHADOW_FILE)
+        n_pin = sum(r.get("Pin Posted") == "Y" for r in new_rows)
+        n_lost = sum(r.get("Pin Posted") == "Y" and not r.get("WithPin Method") for r in new_rows)
+        print(f"📌 Pinnacle test: Pinnacle posted on {n_pin} of {len(new_rows)} new plays • "
+              f"{n_lost} would be dropped with Pinnacle • {len(shadow_new)} only-with-Pinnacle plays shadow-logged")
+    except Exception as e:
+        print(f"Pinnacle shadow error: {type(e).__name__}: {e}")
     if new_rows:
         send_discord_digest(new_rows, run_ts)
     else:
