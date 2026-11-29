@@ -40,6 +40,9 @@ FIELDNAMES = [
     "Novig Close Fair %", "Novig CLV %", "Scanner Version",
     "Bet Link",   # the link the Odds API returned for this play (betslip, market or game page)
     "Bet Sids",   # the book's own event / market / selection ids (for building app betslip links)
+    # shadow projection model (model.py): projected stat, win probability for the logged side,
+    # edge at the logged odds, games used. Tracking only: never used to pick, stake or list a play.
+    "Model Proj", "Model Prob %", "Model Edge %", "Model Games",
 ]
 GRADED = {"WIN", "LOSS", "PUSH", "VOID"}
 
