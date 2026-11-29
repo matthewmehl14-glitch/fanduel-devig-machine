@@ -48,6 +48,14 @@ MIN_GAMES = {"basketball": 5, "icehockey": 6, "americanfootball": 3}
 MAX_GAMES = {"basketball": 30, "icehockey": 30, "americanfootball": 17}
 PRIOR_STRENGTH = 8      # games' worth of weight the market-typical spread gets
 PROB_CLAMP = (0.02, 0.98)
+MODEL_VERSION = "v2"
+
+# Live settings (backtest_model.py tests every combination; flip these if it shows a version is better).
+USE_HURDLE = True       # NFL rush/receiving yards: chance of a zero (or negative) game, then a gamma for the rest
+USE_SPLIT_VAR = False   # NBA/NHL: build the spread from minutes variance + per-minute rate variance separately
+# Hurdle: typical share of games at <= 0 yards for the players who get these props, and its weight in games
+HURDLE_PRIOR = {"Reception Yds": 0.06, "Rush Yds": 0.05}
+HURDLE_PRIOR_STRENGTH = 4
 
 
 def family(sport_key):
@@ -118,13 +126,17 @@ def _gammainc_lower(a, x):
     return 1.0 - math.exp(-x + a * math.log(x) - gln) * h
 
 
-def side_probs(dist, mean, spread, line):
-    """(P(over), P(under)) with pushes removed. Stats are whole numbers, so lines use a continuity edge."""
-    lo, hi = math.floor(line), math.ceil(line)        # over needs >= floor+1, under needs <= ceil-1
-    if line == lo:                                    # whole-number line: lo == hi == line
-        over_cut, under_cut = line + 1, line - 1
-    else:
-        over_cut, under_cut = hi, lo
+def _cuts(line):
+    """Whole-number stats: over needs >= over_cut, under needs <= under_cut; on a whole-number line the
+    line itself is a push."""
+    if line == math.floor(line):
+        return int(line) + 1, int(line) - 1
+    return math.ceil(line), math.floor(line)
+
+
+def side_probs_raw(dist, mean, spread, line, p0=0.0):
+    """(P(over), P(under), P(push)) before any normalization or clamp. p0 = hurdle chance of <= 0 (gamma only)."""
+    over_cut, under_cut = _cuts(line)
     if dist == "count":
         under = _nb_cdf(under_cut, mean, spread)
         over = 1.0 - _nb_cdf(over_cut - 1, mean, spread)
@@ -132,20 +144,53 @@ def side_probs(dist, mean, spread, line):
         sd = max(spread * mean, 0.5)
         under = _norm_cdf((under_cut + 0.5 - mean) / sd)
         over = 1.0 - _norm_cdf((over_cut - 0.5 - mean) / sd)
-    else:                                             # gamma
-        shape, scale = 1.0 / spread ** 2, mean * spread ** 2
-        under = _gammainc_lower(shape, max(under_cut + 0.5, 0) / scale)
-        over = 1.0 - _gammainc_lower(shape, max(over_cut - 0.5, 0) / scale)
+    else:                                             # gamma, optionally with a hurdle at zero
+        pos_mean = mean / (1.0 - p0) if p0 < 1 else 0.0
+        if pos_mean <= 0:
+            under, over = 1.0, 0.0
+        else:
+            shape, scale = 1.0 / spread ** 2, pos_mean * spread ** 2
+            cdf = lambda t: p0 + (1.0 - p0) * _gammainc_lower(shape, t / scale) if t > 0 else p0
+            under = cdf(under_cut + 0.5) if under_cut >= 0 else 0.0
+            over = 1.0 - cdf(over_cut - 0.5)
+    under, over = max(under, 0.0), max(over, 0.0)
+    return over, under, max(1.0 - over - under, 0.0)
+
+
+def side_probs(dist, mean, spread, line, p0=0.0):
+    """(P(over), P(under)) with pushes removed: the scale devigged market prices use."""
+    over, under, _ = side_probs_raw(dist, mean, spread, line, p0)
     total = over + under
     if total <= 0:
         return None
     return over / total, under / total
 
 
+def expected_value(p_win, p_push, decimal_odds):
+    """EV per 1 unit staked, with pushes refunded (not counted as losses)."""
+    return p_win * decimal_odds + p_push - 1.0
+
+
 # ------------------------------------------------------------------ projection
-def project(games, sport_key, market, line):
+def _wmean(w, xs):
+    return sum(a * b for a, b in zip(w, xs)) / sum(w)
+
+
+def _wvar(w, xs):
+    m = _wmean(w, xs)
+    sw = sum(w)
+    n_eff = sw ** 2 / sum(a * a for a in w)
+    return sum(a * (b - m) ** 2 for a, b in zip(w, xs)) / sw * n_eff / max(n_eff - 1, 1)
+
+
+def project(games, sport_key, market, line, hurdle=None, split_var=None):
     """games: list of (value, minutes or None), most recent first, DNPs already removed.
-    Returns {"proj", "p_over", "p_under", "games", "spread", "dist"} or None when there isn't enough data."""
+    hurdle / split_var default to USE_HURDLE / USE_SPLIT_VAR (the backtest passes them explicitly).
+    Returns None when there isn't enough data, else a dict with:
+      proj, p_over, p_under (pushes removed, clamped; these two always add to 1),
+      p_over_raw, p_under_raw, p_push (unclamped), games, n_eff, spread, dist, p0, minutes, version."""
+    hurdle = USE_HURDLE if hurdle is None else hurdle
+    split_var = USE_SPLIT_VAR if split_var is None else split_var
     fam = family(sport_key)
     spec = SPEC.get((fam, market)) if fam else None
     if not spec or line is None:
@@ -161,30 +206,54 @@ def project(games, sport_key, market, line):
     n_eff = sw ** 2 / sum(x * x for x in w)
 
     mins = [m for _, m in games]
-    if fam in MIN_HALF_LIFE and all(m is not None and m > 0 for m in mins):
+    has_min = fam in MIN_HALF_LIFE and all(m is not None and m > 0 for m in mins)
+    exp_min = None
+    if has_min:
         wm = [0.5 ** (i / MIN_HALF_LIFE[fam]) for i in range(n)]
-        exp_min = sum(a * b for a, b in zip(wm, mins)) / sum(wm)
+        exp_min = _wmean(wm, mins)
         rate = sum(a * b for a, b in zip(w, xs)) / sum(a * b for a, b in zip(w, mins))
         mean = rate * exp_min
     else:
-        mean = sum(a * b for a, b in zip(w, xs)) / sw
+        mean = _wmean(w, xs)
 
-    wmean = sum(a * b for a, b in zip(w, xs)) / sw
-    var = sum(a * (b - wmean) ** 2 for a, b in zip(w, xs)) / sw * n_eff / max(n_eff - 1, 1)
+    # spread: variance of the stat, either straight from past totals (v1) or built from
+    # minutes variance and per-minute rate variance (split): Var(Y) = M^2 Var(R) + R^2 Var(M) + Var(R) Var(M)
+    if split_var and has_min:
+        rates = [x / m for x, m in zip(xs, mins)]
+        var_r, var_m = _wvar(w, rates), _wvar(wm, mins)
+        var = exp_min ** 2 * var_r + rate ** 2 * var_m + var_r * var_m
+        base = mean
+    else:
+        var = _wvar(w, xs)
+        base = _wmean(w, xs)
+
+    p0 = 0.0
+    if dist == "gamma" and hurdle:
+        obs0 = _wmean(w, [1.0 if x <= 0 else 0.0 for x in xs])
+        pr0 = HURDLE_PRIOR.get(market, 0.05)
+        p0 = (n_eff * obs0 + HURDLE_PRIOR_STRENGTH * pr0) / (n_eff + HURDLE_PRIOR_STRENGTH)
+        pos = [(a, x) for a, x in zip(w, xs) if x > 0]
+        if len(pos) >= 3:                              # spread of the non-zero games only
+            pw, px = [a for a, _ in pos], [x for _, x in pos]
+            var, base = _wvar(pw, px), _wmean(pw, px)
+
     if dist == "count":
-        obs = var / wmean if wmean > 0 else prior
+        obs = var / base if base > 0 else prior
         spread = min(max((n_eff * obs + PRIOR_STRENGTH * prior) / (n_eff + PRIOR_STRENGTH), 1.0), 3.0)
     else:
-        obs = math.sqrt(var) / wmean if wmean > 0 else prior
+        obs = math.sqrt(var) / base if base > 0 else prior
         spread = min(max((n_eff * obs + PRIOR_STRENGTH * prior) / (n_eff + PRIOR_STRENGTH), 0.12), 1.2)
 
     if mean <= 0:
-        p_over, p_under = 0.0, 1.0
+        over_raw, under_raw, push = 0.0, 1.0, 0.0
     else:
-        probs = side_probs(dist, mean, spread, line)
-        if probs is None:
-            return None
-        p_over, p_under = probs
+        over_raw, under_raw, push = side_probs_raw(dist, mean, spread, line, p0)
+    total = over_raw + under_raw
+    if total <= 0:
+        return None
     lo, hi = PROB_CLAMP
-    p_over = min(max(p_over, lo), hi)
-    return {"proj": mean, "p_over": p_over, "p_under": 1.0 - p_over, "games": n, "spread": spread, "dist": dist}
+    p_over = min(max(over_raw / total, lo), hi)
+    return {"proj": mean, "p_over": p_over, "p_under": 1.0 - p_over,
+            "p_over_raw": over_raw, "p_under_raw": under_raw, "p_push": push,
+            "games": n, "n_eff": n_eff, "spread": spread, "dist": dist, "p0": p0,
+            "minutes": exp_min, "version": MODEL_VERSION + ("h" if p0 else "") + ("s" if split_var and has_min else "")}
