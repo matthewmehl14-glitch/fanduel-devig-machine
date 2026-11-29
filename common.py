@@ -254,12 +254,12 @@ def meets_chaching(row):
 
 # ---------------------------------------------------------------- calienta (tracking only)
 # Two parts, one rule:
-#   NHL: Shots On Goal Unders, logged edge >= 4%, method BOTH or FD (FD includes disagreed and SOLO)
+#   NHL: Shots On Goal Unders, logged edge >= 4%, method BOTH (FD dropped Nov 29: 29-40, -13.5u live)
 #   NBA: Points Unders, method BOTH (any edge the scanner logs, any odds)
 # Current scanner only (rows with an Event ID). Not starred, not bet.
 CAL_NHL_MARKET = "Shots On Goal"
 CAL_NHL_MIN_EDGE = 4.0
-CAL_NHL_METHODS = {"both", "fd"}
+CAL_NHL_METHODS = {"both"}
 CAL_NBA_MARKET = "Points"
 CAL_NBA_METHODS = {"both"}
 CAL_START = "2026-11-07"     # live tracking starts
