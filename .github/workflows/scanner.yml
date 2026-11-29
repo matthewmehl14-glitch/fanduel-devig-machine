@@ -39,6 +39,7 @@ jobs:
             git add ev_plays_log.csv
             [ -f line_history.csv ] && git add line_history.csv
             [ -f pinnacle_shadow.csv ] && git add pinnacle_shadow.csv
+            [ -f chase_state.json ] && git add chase_state.json
             if ! git diff --quiet --cached; then
               git commit -m "Auto-log new EV plays"
               git pull origin main --rebase
