@@ -635,12 +635,15 @@ def _l10_value(raw):
     return safe_float(s)
 
 
-def _l10_games(league, athlete_id):
-    """Most recent games first: list of {stat key: raw value} for regular season / postseason games."""
-    ck = (league, athlete_id)
+def _l10_games(league, athlete_id, season=None):
+    """Most recent games first: list of {stat key: raw value} for regular season / postseason games.
+    Each row also carries ("d", "date") = ESPN game date (ISO) and ("d", "event") = ESPN event id.
+    season=None is ESPN's current season; pass a season year for an earlier one."""
+    ck = (league, athlete_id, season)
     if ck in _l10_cache["log"]:
         return _l10_cache["log"][ck]
-    data = _espn_get(f"{ESPN_WEB}/{league[0]}/{league[1]}/athletes/{athlete_id}/gamelog") or {}
+    url = f"{ESPN_WEB}/{league[0]}/{league[1]}/athletes/{athlete_id}/gamelog"
+    data = _espn_get(url + (f"?season={season}" if season else "")) or {}
     names, labels = data.get("names") or [], data.get("labels") or []
     info = data.get("events") or {}
     games = []
@@ -661,6 +664,8 @@ def _l10_games(league, athlete_id):
                     if i < len(labels):
                         row.setdefault(("l", labels[i]), v)
                 when = (info.get(str(ev.get("eventId"))) or {}).get("gameDate") or ""
+                row[("d", "date")] = when
+                row[("d", "event")] = str(ev.get("eventId") or "")
                 games.append((when, row))
     if not games and data:
         _l10_warn(("shape", league), f"no games parsed from ESPN game log for {league[1]} (keys: {sorted(data)[:8]})")
@@ -755,6 +760,54 @@ def _minutes(g, sport):
     return None
 
 
+def _prev_season(league, when):
+    """ESPN season year of the season before the one in progress at `when`."""
+    if league[0] == "football":                  # NFL season = the year it starts (Sept)
+        cur = when.year if when.month >= 8 else when.year - 1
+    else:                                        # NBA / NHL season = the year it ends
+        cur = when.year + 1 if when.month >= 8 else when.year
+    return cur - 1
+
+
+def model_games(row, before=None):
+    """(value, minutes) per game for the row's player and market, most recent first: this season plus
+    last season, DNPs removed, and only games that started before `before` (UTC datetime) if given.
+    Returns None if the game, player or game log can't be found."""
+    recipe = L10_STATS.get(row["Market"])
+    if not recipe:
+        return None
+    league, teams = _l10_teams(row)
+    if not teams:
+        return None
+    aid = _l10_athlete(row, league, teams)
+    if not aid:
+        return None
+    when = before or datetime.now(timezone.utc)
+    seen, rows = set(), []
+    for season in (None, _prev_season(league, when)):
+        for g in _l10_games(league, aid, season):
+            ev = g.get(("d", "event"))
+            if ev and ev in seen:
+                continue
+            seen.add(ev)
+            rows.append(g)
+    rows.sort(key=lambda g: g.get(("d", "date")) or "", reverse=True)
+    games = []
+    for g in rows:
+        if before is not None:
+            gd = parse_iso(g.get(("d", "date")))
+            if gd is None or gd >= before:
+                continue                              # only games already played at prediction time
+        v = _l10_stat(g, recipe)
+        if v is None:
+            continue
+        m = _minutes(g, row["Sport"])
+        if m is not None and m <= 0:
+            continue                                  # DNP
+        games.append((v, m))
+    return games
+
+
 def add_model(rows):
     """Fill 'Model Proj', 'Model Prob %' (for the logged side), 'Model Edge %', 'Model Games'. Never raises."""
     done = 0
@@ -767,30 +820,18 @@ def add_model(rows):
             if not recipe or line is None or not model.supports(row["Sport"], row["Market"]):
                 continue
             done += 1
-            league, teams = _l10_teams(row)
-            if not teams:
-                continue
-            aid = _l10_athlete(row, league, teams)
-            if not aid:
-                continue
-            games = []
-            for g in _l10_games(league, aid):
-                v = _l10_stat(g, recipe)
-                if v is None:
-                    continue
-                m = _minutes(g, row["Sport"])
-                if m is not None and m <= 0:
-                    continue                                  # DNP
-                games.append((v, m))
-            res = model.project(games, row["Sport"], row["Market"], line)
+            games = model_games(row, before=parse_iso(row.get("Commence Time")))
+            res = model.project(games or [], row["Sport"], row["Market"], line)
             if not res:
                 continue
-            p = res["p_under"] if row["Side"].strip().lower() == "under" else res["p_over"]
+            under = row["Side"].strip().lower() == "under"
+            p = res["p_under"] if under else res["p_over"]            # pushes removed (devig scale)
+            p_raw = res["p_under_raw"] if under else res["p_over_raw"]
             o = parse_american(row["Odds"])
             dec = 1 + o / 100 if o > 0 else 1 + 100 / abs(o)
             row["Model Proj"] = f"{res['proj']:.1f}"
             row["Model Prob %"] = f"{p * 100:.1f}"
-            row["Model Edge %"] = f"{(p * dec - 1) * 100:.2f}"
+            row["Model Edge %"] = f"{model.expected_value(p_raw, res['p_push'], dec) * 100:.2f}"
             row["Model Games"] = str(res["games"])
         except Exception as e:                                # never let the model break a scan
             _l10_warn(("model", type(e).__name__), f"model error {type(e).__name__}: {e}")
