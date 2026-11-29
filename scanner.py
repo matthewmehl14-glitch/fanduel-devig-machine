@@ -938,15 +938,17 @@ def _study_bit(r):
 
 
 def send_discord_digest(new_rows, run_ts):
-    """Bet-list digest: 🍀 Lucky plays, then ⚡ Retail plays, each with full detail. Every other logged
-    play is summarized in one line (still logged and graded, just not recommended)."""
+    """Bet-list digest: 🍀 Lucky, ⚡ Retail, then 🚒 Calienta plays, each with full detail (a play shows once,
+    under the first of those it fits). Every other logged play is summarized in one line."""
     if not DISCORD_WEBHOOK_URL or not new_rows:
         return
     focus = sorted([r for r in new_rows if meets_lucky(r)], key=lambda r: -float(r["Edge %"]))
     retail = sorted([r for r in new_rows if not meets_lucky(r) and meets_retail(r)], key=lambda r: -float(r["Edge %"]))
-    rest = [r for r in new_rows if not meets_lucky(r) and not meets_retail(r)]
+    cal = sorted([r for r in new_rows if not meets_lucky(r) and not meets_retail(r) and meets_calienta(r)],
+                 key=lambda r: -float(r["Edge %"]))
+    rest = [r for r in new_rows if not meets_lucky(r) and not meets_retail(r) and not meets_calienta(r)]
     tag_rules = [("⚡", meets_retail), ("🚒", meets_calienta), ("🏀", meets_pj)]
-    n_focus, n_retail = len(focus), len(retail)
+    n_focus, n_retail, n_cal = len(focus), len(retail), len(cal)
 
     def detail(r, emoji):
         also = "".join(e for e, f in tag_rules if e != emoji and f(r))
@@ -966,8 +968,11 @@ def send_discord_digest(new_rows, run_ts):
     if retail:
         entries.append((f"**⚡ RETAIL — {n_retail} play{'s' if n_retail != 1 else ''}**", False))
         entries += [(detail(r, "⚡"), True) for r in retail]
+    if cal:
+        entries.append((f"**🚒 CALIENTA — {n_cal} play{'s' if n_cal != 1 else ''}**", False))
+        entries += [(detail(r, "🚒"), True) for r in cal]
     if rest:
-        tags = " • ".join(f"{e} {sum(f(r) for r in rest)}" for e, f in tag_rules[1:] if any(f(r) for r in rest))
+        tags = " • ".join(f"{e} {sum(f(r) for r in rest)}" for e, f in tag_rules[2:] if any(f(r) for r in rest))
         entries.append((f"· {len(rest)} other play{'s' if len(rest) != 1 else ''} logged, not on the bet list"
                         + (f" ({tags})" if tags else ""), False))
 
@@ -988,7 +993,7 @@ def send_discord_digest(new_rows, run_ts):
         pages.append(cur)
 
     total = len(new_rows)
-    title_base = f"🍀 {n_focus} Lucky • ⚡ {n_retail} Retail / {total} logged"
+    title_base = f"🍀 {n_focus} Lucky • ⚡ {n_retail} Retail • 🚒 {n_cal} Calienta / {total} logged"
     first = 1
     for i, page in enumerate(pages):
         body = ""
@@ -1000,8 +1005,9 @@ def send_discord_digest(new_rows, run_ts):
         embed = {
             "title": title_base + part,
             "description": (header if i == 0 else "") + body,
-            "color": 0x2ECC71 if n_focus else (0xF1C40F if n_retail else 0x808080),   # green Lucky, yellow Retail
-            "footer": {"text": (f"Plays {first}–{last} of {n_focus + n_retail} bet-list plays • " if n_plays else "") + f"Scanned {run_ts} CT"},
+            "color": 0x2ECC71 if n_focus else (0xF1C40F if n_retail else (0xE67E22 if n_cal else 0x808080)),
+            # green Lucky, yellow Retail, orange Calienta
+            "footer": {"text": (f"Plays {first}–{last} of {n_focus + n_retail + n_cal} bet-list plays • " if n_plays else "") + f"Scanned {run_ts} CT"},
         }
         first = last + 1 if n_plays else first
         try:
