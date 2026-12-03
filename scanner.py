@@ -24,7 +24,10 @@ import requests
 import model
 from common import (
     CT, UNIT_SIZE, american_to_decimal, american_to_prob, fmt_american,
-    load_rows, match_name, STUDY_AGREE_EDGE, meets_gemini, meets_pj, meets_merica, meets_retail, CAL_MIN_EDGE, calibrated_prob_edge, fit_calibration, meets_lucky, meets_wtf, meets_calienta, meets_candidate, meets_chaching, meets_dogs, meets_rule, meets_hope, meets_rule3, meets_rule5, meets_unders, normalize_name, parse_american, parse_iso,
+    load_rows, match_name, STUDY_AGREE_EDGE, meets_gemini, meets_pj, meets_merica, meets_retail,
+    meets_core_unders, meets_bet_list, CAL_MIN_EDGE, calibrated_prob_edge, fit_calibration,
+    meets_lucky, meets_wtf, meets_calienta, meets_candidate, meets_chaching, meets_dogs, meets_rule,
+    meets_hope, meets_rule3, meets_rule5, meets_unders, normalize_name, parse_american, parse_iso,
     play_key, prob_to_american, safe_float, save_rows, PIN_SHADOW_FILE, meets_chase,
 )
 
@@ -51,7 +54,7 @@ BETTABLE_BOOKS = {"novig", "fanduel", "draftkings", "betmgm", "williamhill_us"}
 # Pinnacle shadow test: the fair price Pinnacle would give at this weight, logged next to each play
 PIN_TEST_WEIGHT = 3.0
 PIN_TEST_WEIGHTS = {**BOOK_WEIGHTS, "pinnacle": PIN_TEST_WEIGHT}
-SCANNER_VERSION = "2026-11-29"   # model (shadow), Pinnacle shadow test, Novig/BetMGM links, Calienta in digest
+SCANNER_VERSION = "2026-12-03"   # Lucky Unders (no time win), Retail (U or Study>=3.5%), Core Unders BOTH, Chase tracking-only
 ANCHOR_BOOKS = {"novig", "fanduel"}
 
 # Shadow "study" weights from the published player-prop study. Only books we already pull are
@@ -514,7 +517,7 @@ def _withpin_fields(c):
     }
 
 
-STEAM_RULES = [("🍀", meets_lucky), ("⚡", meets_retail), ("🚒", meets_calienta), ("🏀", meets_pj)]
+STEAM_RULES = [("🍀", meets_lucky), ("⚡", meets_retail), ("🎯", meets_core_unders), ("🚒", meets_calienta)]
 STEAM_ALERTS = []   # filled during the scan, posted to Discord at the end
 
 
@@ -1088,26 +1091,29 @@ def _study_bit(r):
 
 
 def send_discord_digest(new_rows, run_ts):
-    """Bet-list digest: 🍀 Lucky, ⚡ Retail, then 🚒 Calienta plays, each with full detail (a play shows once,
-    under the first of those it fits). Every other logged play is summarized in one line."""
+    """Bet-list digest: 🍀 Lucky Unders, ⚡ Retail, then 🎯 Core Unders (BOTH), each with full detail
+    (a play shows once, under the first section it fits). Standalone Novig plays outside Lucky / Core
+    Unders and standalone Chase plays stay off the bet list (logged & tracked only)."""
     if not DISCORD_WEBHOOK_URL or not new_rows:
         return
-    focus = sorted([r for r in new_rows if meets_lucky(r)], key=lambda r: -float(r["Edge %"]))
-    retail = sorted([r for r in new_rows if not meets_lucky(r) and meets_retail(r)], key=lambda r: -float(r["Edge %"]))
-    cal = sorted([r for r in new_rows if not meets_lucky(r) and not meets_retail(r) and meets_calienta(r)],
-                 key=lambda r: -float(r["Edge %"]))
-    shown = lambda r: meets_lucky(r) or meets_retail(r) or meets_calienta(r)
-    chase = sorted([r for r in new_rows if not shown(r) and meets_chase(r)], key=lambda r: -float(r["Edge %"]))
-    rest = [r for r in new_rows if not shown(r) and not meets_chase(r)]
-    tag_rules = [("⚡", meets_retail), ("🚒", meets_calienta), ("🏃", meets_chase), ("🏀", meets_pj)]
-    n_focus, n_retail, n_cal, n_chase = len(focus), len(retail), len(cal), len(chase)
+    bet_list = [r for r in new_rows if meets_bet_list(r)]
+    focus = sorted([r for r in bet_list if meets_lucky(r)], key=lambda r: -float(r["Edge %"]))
+    retail = sorted([r for r in bet_list if not meets_lucky(r) and meets_retail(r)], key=lambda r: -float(r["Edge %"]))
+    core = sorted([r for r in bet_list if not meets_lucky(r) and not meets_retail(r) and meets_core_unders(r)],
+                  key=lambda r: -float(r["Edge %"]))
+    rest = [r for r in new_rows if not meets_bet_list(r)]
+    tag_rules = [("⚡", meets_retail), ("🎯", meets_core_unders), ("🚒", meets_calienta)]
+    n_focus, n_retail, n_core = len(focus), len(retail), len(core)
+    n_chase_track = sum(meets_chase(r) for r in rest)
 
     def detail(r, emoji):
         also = "".join(e for e, f in tag_rules if e != emoji and f(r))
+        st_val = safe_float(r.get("Study Edge %"))
+        study_note = f" • {_study_bit(r)}" if (emoji == "⚡" and st_val is not None and st_val >= STUDY_AGREE_EDGE) else ""
         return (f"{emoji} **{r['Player']}** {_short_side(r)}\n"
                 f"**{_odds_pct(r['Odds'])} @ {r['Bookmaker']}** • **{r['Kelly Units']}u (${r['Bet Amount']})** • "
-                f"edge {float(r['Edge %']):.2f}% • {_method_word(r)}{_bet_link(r)}\n"
-                + (f"🏃 {r['Chase Detail']}" + ("" if meets_chase(r) else " (Novig didn't confirm)") + "\n"
+                f"edge {float(r['Edge %']):.2f}% • {_method_word(r)}{study_note}{_bet_link(r)}\n"
+                + (f"🏃 {r['Chase Detail']} (tracking only" + ("" if meets_chase(r) else ", Novig unconfirmed") + ")\n"
                    if r.get("Chase") else "")
                 + (f"{_l10_bit(r, True)}" + (f" • {_model_bit(r)}" if r.get("Model Proj") else "") + "\n"
                    if r.get("L10 Hits") else (f"{_model_bit(r)}\n" if r.get("Model Proj") else "")) +
@@ -1115,23 +1121,25 @@ def send_discord_digest(new_rows, run_ts):
 
     entries = []   # (text, is_play)
     if focus:
-        entries.append((f"**🍀 LUCKY — {n_focus} play{'s' if n_focus != 1 else ''}**", False))
+        entries.append((f"**🍀 LUCKY UNDERS — {n_focus} play{'s' if n_focus != 1 else ''}**", False))
         entries += [(detail(r, "🍀"), True) for r in focus]
     else:
         entries.append(("**🍀 No Lucky plays this scan**", False))
     if retail:
         entries.append((f"**⚡ RETAIL — {n_retail} play{'s' if n_retail != 1 else ''}**", False))
         entries += [(detail(r, "⚡"), True) for r in retail]
-    if cal:
-        entries.append((f"**🚒 CALIENTA — {n_cal} play{'s' if n_cal != 1 else ''}**", False))
-        entries += [(detail(r, "🚒"), True) for r in cal]
-    if chase:
-        entries.append((f"**🏃 CHASE — {n_chase} play{'s' if n_chase != 1 else ''}** (FanDuel + Novig moved, book didn't)", False))
-        entries += [(detail(r, "🏃"), True) for r in chase]
+    if core:
+        entries.append((f"**🎯 CORE UNDERS (BOTH) — {n_core} play{'s' if n_core != 1 else ''}**", False))
+        entries += [(detail(r, "🎯"), True) for r in core]
     if rest:
-        tags = " • ".join(f"{e} {sum(f(r) for r in rest)}" for e, f in tag_rules[3:] if any(f(r) for r in rest))
+        track_notes = []
+        if n_chase_track:
+            track_notes.append(f"🏃 {n_chase_track} chase tracking-only")
+        n_novig_skip = sum((r.get("Bookmaker") or "").strip() == "Novig" for r in rest)
+        if n_novig_skip:
+            track_notes.append(f"{n_novig_skip} standalone Novig skipped")
         entries.append((f"· {len(rest)} other play{'s' if len(rest) != 1 else ''} logged, not on the bet list"
-                        + (f" ({tags})" if tags else ""), False))
+                        + (f" ({' • '.join(track_notes)})" if track_notes else ""), False))
 
     def u16(text):
         return len(text.encode("utf-16-le")) // 2
@@ -1150,8 +1158,7 @@ def send_discord_digest(new_rows, run_ts):
         pages.append(cur)
 
     total = len(new_rows)
-    title_base = (f"🍀 {n_focus} Lucky • ⚡ {n_retail} Retail • 🚒 {n_cal} Calienta"
-                  + (f" • 🏃 {n_chase} Chase" if n_chase else "") + f" / {total} logged")
+    title_base = f"🍀 {n_focus} Lucky • ⚡ {n_retail} Retail • 🎯 {n_core} Core U / {total} logged"
     first = 1
     for i, page in enumerate(pages):
         body = ""
@@ -1163,9 +1170,9 @@ def send_discord_digest(new_rows, run_ts):
         embed = {
             "title": title_base + part,
             "description": (header if i == 0 else "") + body,
-            "color": 0x2ECC71 if n_focus else (0xF1C40F if n_retail else (0xE67E22 if n_cal else (0x3498DB if n_chase else 0x808080))),
-            # green Lucky, yellow Retail, orange Calienta
-            "footer": {"text": (f"Plays {first}–{last} of {n_focus + n_retail + n_cal + n_chase} bet-list plays • " if n_plays else "") + f"Scanned {run_ts} CT"},
+            "color": 0x2ECC71 if n_focus else (0xF1C40F if n_retail else (0xE67E22 if n_core else 0x808080)),
+            # green Lucky, yellow Retail, orange Core Unders
+            "footer": {"text": (f"Plays {first}–{last} of {n_focus + n_retail + n_core} bet-list plays • " if n_plays else "") + f"Scanned {run_ts} CT"},
         }
         first = last + 1 if n_plays else first
         try:
@@ -1442,3 +1449,4 @@ def run():
 
 if __name__ == "__main__":
     run()
+Analyzing
