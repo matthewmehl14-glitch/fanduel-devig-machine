@@ -333,45 +333,38 @@ def meets_wtf(row):
     return -139 <= odds <= 139 and 3.0 <= h <= 6.0 and method in ("fd", "consensus") and edge >= 4.0
 
 
-# ---------------------------------------------------------------- lucky charm (tracking only)
-# Three filters, then one of three sport windows. "Edge" is the logged Edge %; hours out as in WTF.
+# ---------------------------------------------------------------- 🍀 Lucky Charm
+# Tightened Dec 3: Unders only, no time-of-day windows, unified -139..+139 odds cap.
 # Step 1  Sharp consensus: if Fair Books lists 3+ books, at least 2 must be sharp
 #         (FanDuel, DraftKings, Novig, Pinnacle). 1-2 book fair lines pass.
 # Step 2  fd guardrail: for Method "fd", Cons Edge % (if filled) >= 2.0 and Study Edge % (if filled) >= 2.0.
-# Step 3  No Total Saves. Overs must clear a 1.5-point haircut on True Prob %:
-#         ((True Prob % - 1.5) / 100 * decimal odds - 1) * 100 >= 3.5
-# NBA: Unders only; no Rebounds or Threes; odds -139..+114; >=9h or <=6h out; edge >= 4.5%
-# NHL: Shots On Goal; Under or haircut-passing Over; odds -139..+139; >=6h or <=5h out; edge 4.0-7.5%
-# NFL: any market; Under or haircut-passing Over; odds -139..+139; 1-6h out; fd or consensus; edge 3.5-7.5%
-# All bounds inclusive. Not starred, not bet.
+# Step 3  Unders only, no Total Saves, odds -139..+139 (inclusive).
+# NBA: no Rebounds or Threes; edge >= 4.5%
+# NHL: Shots On Goal; edge 4.0-7.5%
+# NFL: any market; fd or consensus; edge 3.5-7.5%
 LUCKY_SHARP_BOOKS = {"FanDuel", "DraftKings", "Novig", "Pinnacle"}
 LUCKY_FLOOR = 2.0            # Step 2 floor for Cons Edge % and Study Edge %, percent
-LUCKY_OVER_HAIRCUT = 1.5     # Step 3, percentage points off True Prob %
-LUCKY_OVER_MIN_EDGE = 3.5    # Step 3, adjusted edge needed for an Over
-LUCKY_START = "2026-11-07"   # live tracking starts
-LUCKY_NHL_MAX_H = 5.1        # NHL plays found up to ~5h out count (was 3h before the 5-hour lookahead)
+LUCKY_MIN_ODDS = -139        # American odds, inclusive
+LUCKY_MAX_ODDS = 139
+LUCKY_START = "2026-11-07"   # live tracking starts (tightened Dec 3: Unders only, no time windows)
 LUCKY_BACKTEST_FROM = "2026-10-15"
 
 
-def lucky_over_adjusted_edge(row):
-    try:
-        p = float(row.get("True Prob %") or "")
-        odds = float(str(row.get("Odds") or "").replace("+", "").strip())
-    except ValueError:
-        return None
-    dec = odds / 100 + 1 if odds > 0 else 100 / -odds + 1
-    return ((p - LUCKY_OVER_HAIRCUT) / 100 * dec - 1) * 100
-
-
 def meets_lucky(row):
-    sport, market, method = row.get("Sport"), (row.get("Market") or "").strip(), row.get("Method")
+    if not (row.get("Event ID") or "").strip():
+        return False
+    sport, market, method = row.get("Sport"), (row.get("Market") or "").strip(), (row.get("Method") or "").strip()
     side = (row.get("Side") or "").strip().lower()
+    if not method or side != "under":
+        return False
     if sport not in ("basketball_nba", "icehockey_nhl", "americanfootball_nfl"):
         return False
     try:
-        odds = float(str(row.get("Odds") or "").replace("+", "").strip())
+        odds = parse_american(row.get("Odds"))
         edge = float(row.get("Edge %") or "")
-    except ValueError:
+    except (TypeError, ValueError):
+        return False
+    if not ((LUCKY_MIN_ODDS <= odds <= -100) or (100 <= odds <= LUCKY_MAX_ODDS)):
         return False
     # Step 1: sharp consensus
     books = [b.strip() for b in (row.get("Fair Books") or "").split(",") if b.strip()]
@@ -387,28 +380,14 @@ def meets_lucky(row):
                         return False
                 except ValueError:
                     return False
-    # Step 3: market cleanup + Over haircut
+    # Step 3: clean markets (Unders only, no time-of-day windows)
     if market == "Total Saves":
         return False
-    if side == "over":
-        adj = lucky_over_adjusted_edge(row)
-        if adj is None or adj < LUCKY_OVER_MIN_EDGE:
-            return False
-    elif side != "under":
-        return False
-    h = hours_before_start(row)
-    if h is None:
-        return False
     if sport == "basketball_nba":
-        return (side == "under" and market not in ("Rebounds", "Threes") and -139 <= odds <= 114
-                and (h >= 9.0 or h <= 6.0) and edge >= 4.5)
+        return market not in ("Rebounds", "Threes") and edge >= 4.5
     if sport == "icehockey_nhl":
-        # Window widened Nov 22: the 5-hour lookahead made ">= 6h" impossible, so plays found 3-5h out
-        # were silently dropped. Now: found <= 5h (every play under the 5-hour lookahead) or >= 6h.
-        return (market == "Shots On Goal" and -139 <= odds <= 139 and (h >= 6.0 or h <= LUCKY_NHL_MAX_H)
-                and 4.0 <= edge <= 7.5)
-    return (-139 <= odds <= 139 and 1.0 <= h <= 6.0 and method in ("fd", "consensus")
-            and 3.5 <= edge <= 7.5)
+        return market == "Shots On Goal" and 4.0 <= edge <= 7.5
+    return method in ("fd", "consensus") and 3.5 <= edge <= 7.5
 
 
 # ---------------------------------------------------------------- gemini (tracking only)
@@ -508,13 +487,21 @@ def meets_merica(row):
     return False
 
 
+# ---------------------------------------------------------------- study weights (shadow)
+# "The study agrees" = the study-weight edge is at least the scanner's own minimum edge.
+STUDY_AGREE_EDGE = 3.5   # percent
+
+
 # ---------------------------------------------------------------- ⚡ Retail
-# Plays at retail books you can bet, with the guardrails from the "v2" review (Nov 25):
-#   book: DraftKings, BetMGM, Caesars or FanDuel (not Novig; theScore/Fanatics are never logged)
-#   odds -150 to +130 • consensus edge >= 1.5% (so no FD-solo) • logged edge <= 8%
-#   Overs must still show >= 3.5% edge after a 1.5-point haircut on the win chance
+# Plays at retail books you can bet (revised Dec 3):
+#   book: DraftKings, BetMGM, Caesars or FanDuel (never Novig; theScore/Fanatics are never logged)
+#   odds -150 to +130 (drops heavy favorites <-150 and longshots >+130) • logged edge <= 8%
+#   Unders qualify directly; Overs qualify only when Study Edge % >= 3.5% (Novig-heavy confirmation)
 RETAIL_BOOKS = {"DraftKings", "BetMGM", "Caesars", "FanDuel"}
-RETAIL_START = "2026-11-26"        # live tracking starts
+RETAIL_MIN_ODDS = -150
+RETAIL_MAX_ODDS = 130
+RETAIL_MAX_EDGE = 8.0
+RETAIL_START = "2026-11-26"        # live tracking starts (revised Dec 3: Unders or Study >= 3.5%)
 RETAIL_BACKTEST_FROM = "2026-10-15"
 
 
@@ -526,17 +513,54 @@ def meets_retail(row):
     try:
         odds = parse_american(row.get("Odds"))
         edge = float(row.get("Edge %") or "")
-        cons = float(row.get("Cons Edge %") or "")
     except (TypeError, ValueError):
         return False
-    dec = american_to_decimal(odds)
-    if not (100 / 60 - 0.0001 <= dec <= 2.30) or cons < 1.5 or edge > 8.0:
+    if not ((RETAIL_MIN_ODDS <= odds <= -100) or (100 <= odds <= RETAIL_MAX_ODDS)):
         return False
-    if (row.get("Side") or "").strip() == "Over":
-        p = safe_float(row.get("True Prob %"))
-        if p is None or ((p - 1.5) / 100 * dec - 1) * 100 < 3.5:
-            return False
-    return True
+    if edge > RETAIL_MAX_EDGE:
+        return False
+    side = (row.get("Side") or "").strip().lower()
+    if side == "under":
+        return True
+    if side == "over":
+        st = safe_float(row.get("Study Edge %"))
+        return st is not None and st >= STUDY_AGREE_EDGE
+    return False
+
+
+# ---------------------------------------------------------------- 🎯 Core Markets Unders (BOTH)
+# High-liquidity, public-shaded Unders where BOTH FanDuel devig and the Novig-anchored consensus
+# independently qualify (Method == "both"). Strictly includes all Calienta plays plus NBA PR/PRA
+# and NFL Receptions Unders.
+CORE_UNDER_MARKETS = {
+    "icehockey_nhl": {"Shots On Goal"},
+    "basketball_nba": {"Points", "Points Rebounds", "Points Rebounds Assists"},
+    "americanfootball_nfl": {"Receptions"},
+}
+CORE_UNDERS_START = "2026-12-03"        # live tracking starts
+CORE_UNDERS_BACKTEST_FROM = "2026-10-15"
+
+
+def meets_core_unders(row):
+    if not (row.get("Event ID") or "").strip():
+        return False
+    if (row.get("Side") or "").strip().lower() != "under":
+        return False
+    if (row.get("Method") or "").strip() != "both":
+        return False
+    return (row.get("Market") or "").strip() in CORE_UNDER_MARKETS.get(row.get("Sport"), set())
+
+
+# ---------------------------------------------------------------- master bet-list gate
+# Standalone Novig plays are blocked unless they clear Lucky Charm Unders or Core Markets Unders (BOTH).
+# Chase and Pinnacle shadow remain tracking-only until TRACKING_MIN_GRADED (150+) graded plays.
+TRACKING_MIN_GRADED = 150
+
+
+def meets_bet_list(row):
+    if (row.get("Bookmaker") or "").strip() == "Novig":
+        return meets_lucky(row) or meets_core_unders(row)
+    return meets_lucky(row) or meets_retail(row) or meets_core_unders(row)
 
 
 # ---------------------------------------------------------------- calibration
@@ -600,11 +624,6 @@ def passes_calibration(row):
         return float(row.get("Cal Edge %") or "") >= CAL_MIN_EDGE
     except ValueError:
         return False
-
-
-# ---------------------------------------------------------------- study weights (shadow)
-# "The study agrees" = the study-weight edge is at least the scanner's own minimum edge.
-STUDY_AGREE_EDGE = 3.5   # percent
 
 
 # ---------------------------------------------------------------- odds math
