@@ -335,18 +335,19 @@ def meets_wtf(row):
 
 # ---------------------------------------------------------------- 🍀 Lucky Charm
 # Tightened Dec 3: Unders only, no time-of-day windows, unified -139..+139 odds cap.
+# Tightened Dec 6: NFL requires consensus pricing (Cons Edge % filled, blocking NFL FD SOLO).
 # Step 1  Sharp consensus: if Fair Books lists 3+ books, at least 2 must be sharp
 #         (FanDuel, DraftKings, Novig, Pinnacle). 1-2 book fair lines pass.
 # Step 2  fd guardrail: for Method "fd", Cons Edge % (if filled) >= 2.0 and Study Edge % (if filled) >= 2.0.
 # Step 3  Unders only, no Total Saves, odds -139..+139 (inclusive).
 # NBA: no Rebounds or Threes; edge >= 4.5%
 # NHL: Shots On Goal; edge 4.0-7.5%
-# NFL: any market; fd or consensus; edge 3.5-7.5%
+# NFL: any market; fd or consensus; Cons Edge % required (no FD SOLO); edge 3.5-7.5%
 LUCKY_SHARP_BOOKS = {"FanDuel", "DraftKings", "Novig", "Pinnacle"}
 LUCKY_FLOOR = 2.0            # Step 2 floor for Cons Edge % and Study Edge %, percent
 LUCKY_MIN_ODDS = -139        # American odds, inclusive
 LUCKY_MAX_ODDS = 139
-LUCKY_START = "2026-11-07"   # live tracking starts (tightened Dec 3: Unders only, no time windows)
+LUCKY_START = "2026-11-07"   # live tracking starts (Dec 3: Unders only, no time win; Dec 6: no NFL FD SOLO)
 LUCKY_BACKTEST_FROM = "2026-10-15"
 
 
@@ -387,7 +388,8 @@ def meets_lucky(row):
         return market not in ("Rebounds", "Threes") and edge >= 4.5
     if sport == "icehockey_nhl":
         return market == "Shots On Goal" and 4.0 <= edge <= 7.5
-    return method in ("fd", "consensus") and 3.5 <= edge <= 7.5
+    return (bool((row.get("Cons Edge %") or "").strip())
+            and method in ("fd", "consensus") and 3.5 <= edge <= 7.5)
 
 
 # ---------------------------------------------------------------- gemini (tracking only)
