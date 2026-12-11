@@ -494,16 +494,124 @@ def meets_merica(row):
 STUDY_AGREE_EDGE = 3.5   # percent
 
 
-# ---------------------------------------------------------------- ⚡ Retail
-# Plays at retail books you can bet (revised Dec 3):
-#   book: DraftKings, BetMGM, Caesars or FanDuel (never Novig; theScore/Fanatics are never logged)
-#   odds -150 to +130 (drops heavy favorites <-150 and longshots >+130) • logged edge <= 8%
-#   Unders qualify directly; Overs qualify only when Study Edge % >= 3.5% (Novig-heavy confirmation)
+# ---------------------------------------------------------------- shared sharp/book helpers
 RETAIL_BOOKS = {"DraftKings", "BetMGM", "Caesars", "FanDuel"}
+BETTABLE_BOOK_NAMES = RETAIL_BOOKS | {"Novig"}
+ACTIVE_SPORTS = {"basketball_nba", "icehockey_nhl", "americanfootball_nfl"}
+
+
+def _passes_sharp_guardrails(row):
+    """Step 1 (sharp consensus: >=2 sharp books if Fair Books lists 3+) and
+    Step 2 (fd guardrail: for Method 'fd', Cons Edge % and Study Edge % if filled >= LUCKY_FLOOR)."""
+    books = [b.strip() for b in (row.get("Fair Books") or "").split(",") if b.strip()]
+    if len(books) >= 3 and sum(b in LUCKY_SHARP_BOOKS for b in books) < 2:
+        return False
+    if (row.get("Method") or "").strip() == "fd":
+        for col in ("Cons Edge %", "Study Edge %"):
+            v = (row.get(col) or "").strip()
+            if v:
+                try:
+                    if float(v) < LUCKY_FLOOR:
+                        return False
+                except ValueError:
+                    return False
+    return True
+
+
+def _odds_in_range(odds, lo, hi):
+    """American odds range check skipping the non-existent (-100, +100) gap."""
+    return (lo <= odds <= -100) or (100 <= odds <= hi)
+
+
+# ---------------------------------------------------------------- Strict Retail Unders (helper)
+# Soft retail books (DraftKings, BetMGM, Caesars, FanDuel), Unders only, NBA/NHL/NFL,
+# odds -150..+139, logged edge <= 8.0%, sharp consensus + fd floor >= 2.0%, no NFL FD SOLO.
+STRICT_RETAIL_MIN_ODDS = -150
+STRICT_RETAIL_MAX_ODDS = 139
+STRICT_RETAIL_MAX_EDGE = 8.0
+
+
+def meets_strict_retail_unders(row):
+    if not (row.get("Event ID") or "").strip():
+        return False
+    sport = row.get("Sport")
+    method = (row.get("Method") or "").strip()
+    side = (row.get("Side") or "").strip().lower()
+    book = (row.get("Bookmaker") or "").strip()
+    if not method or side != "under" or sport not in ACTIVE_SPORTS or book not in RETAIL_BOOKS:
+        return False
+    try:
+        odds = parse_american(row.get("Odds"))
+        edge = float(row.get("Edge %") or "")
+    except (TypeError, ValueError):
+        return False
+    if not _odds_in_range(odds, STRICT_RETAIL_MIN_ODDS, STRICT_RETAIL_MAX_ODDS):
+        return False
+    if edge > STRICT_RETAIL_MAX_EDGE:
+        return False
+    if sport == "americanfootball_nfl" and not (row.get("Cons Edge %") or "").strip():
+        return False
+    return _passes_sharp_guardrails(row)
+
+
+# ---------------------------------------------------------------- 🌎 Universal Sharp Unders
+# Single unified rule across NBA / NHL / NFL and bettable books (Novig + Retail):
+#   Universal gate: Unders only • sharp consensus • fd floor >= 2.0% • no NFL FD SOLO
+#   Retail lane (DK / BetMGM / Caesars / FanDuel): any market • odds -150..+139 • edge <= 8.0%
+#   Novig lane: exclude Rebounds / Threes / Total Saves • odds -139..+139 • edge 4.5-7.5%
+UNIVERSAL_NOVIG_EXCLUDE = {"Rebounds", "Threes", "Total Saves"}
+UNIVERSAL_NOVIG_MIN_ODDS = -139
+UNIVERSAL_NOVIG_MAX_ODDS = 139
+UNIVERSAL_NOVIG_MIN_EDGE = 4.5
+UNIVERSAL_NOVIG_MAX_EDGE = 7.5
+UNIVERSAL_START = "2026-12-11"
+UNIVERSAL_BACKTEST_FROM = "2026-10-15"
+
+
+def meets_universal(row):
+    if not (row.get("Event ID") or "").strip():
+        return False
+    sport = row.get("Sport")
+    market = (row.get("Market") or "").strip()
+    method = (row.get("Method") or "").strip()
+    side = (row.get("Side") or "").strip().lower()
+    book = (row.get("Bookmaker") or "").strip()
+    if not method or side != "under" or sport not in ACTIVE_SPORTS or book not in BETTABLE_BOOK_NAMES:
+        return False
+    if sport == "americanfootball_nfl" and not (row.get("Cons Edge %") or "").strip():
+        return False
+    if not _passes_sharp_guardrails(row):
+        return False
+    try:
+        odds = parse_american(row.get("Odds"))
+        edge = float(row.get("Edge %") or "")
+    except (TypeError, ValueError):
+        return False
+    if book in RETAIL_BOOKS:
+        return (_odds_in_range(odds, STRICT_RETAIL_MIN_ODDS, STRICT_RETAIL_MAX_ODDS)
+                and edge <= STRICT_RETAIL_MAX_EDGE)
+    return (_odds_in_range(odds, UNIVERSAL_NOVIG_MIN_ODDS, UNIVERSAL_NOVIG_MAX_ODDS)
+            and UNIVERSAL_NOVIG_MIN_EDGE <= edge <= UNIVERSAL_NOVIG_MAX_EDGE
+            and market not in UNIVERSAL_NOVIG_EXCLUDE)
+
+
+# ---------------------------------------------------------------- 📈 Lucky Charm 2.0 + Strict Retail Unders
+# Combines Lucky Charm Unders (bettable books) OR Strict Retail Unders.
+LUCKY2_START = "2026-12-11"
+LUCKY2_BACKTEST_FROM = "2026-10-15"
+
+
+def meets_lucky2(row):
+    if (row.get("Bookmaker") or "").strip() not in BETTABLE_BOOK_NAMES:
+        return False
+    return meets_lucky(row) or meets_strict_retail_unders(row)
+
+
+# ---------------------------------------------------------------- retired rules (kept for backwards compatibility)
 RETAIL_MIN_ODDS = -150
 RETAIL_MAX_ODDS = 130
 RETAIL_MAX_EDGE = 8.0
-RETAIL_START = "2026-11-26"        # live tracking starts (revised Dec 3: Unders or Study >= 3.5%)
+RETAIL_START = "2026-11-26"
 RETAIL_BACKTEST_FROM = "2026-10-15"
 
 
@@ -517,7 +625,7 @@ def meets_retail(row):
         edge = float(row.get("Edge %") or "")
     except (TypeError, ValueError):
         return False
-    if not ((RETAIL_MIN_ODDS <= odds <= -100) or (100 <= odds <= RETAIL_MAX_ODDS)):
+    if not _odds_in_range(odds, RETAIL_MIN_ODDS, RETAIL_MAX_ODDS):
         return False
     if edge > RETAIL_MAX_EDGE:
         return False
@@ -530,16 +638,12 @@ def meets_retail(row):
     return False
 
 
-# ---------------------------------------------------------------- 🎯 Core Markets Unders (BOTH)
-# High-liquidity, public-shaded Unders where BOTH FanDuel devig and the Novig-anchored consensus
-# independently qualify (Method == "both"). Strictly includes all Calienta plays plus NBA PR/PRA
-# and NFL Receptions Unders.
 CORE_UNDER_MARKETS = {
     "icehockey_nhl": {"Shots On Goal"},
     "basketball_nba": {"Points", "Points Rebounds", "Points Rebounds Assists"},
     "americanfootball_nfl": {"Receptions"},
 }
-CORE_UNDERS_START = "2026-12-03"        # live tracking starts
+CORE_UNDERS_START = "2026-12-03"
 CORE_UNDERS_BACKTEST_FROM = "2026-10-15"
 
 
@@ -554,15 +658,14 @@ def meets_core_unders(row):
 
 
 # ---------------------------------------------------------------- master bet-list gate
-# Standalone Novig plays are blocked unless they clear Lucky Charm Unders or Core Markets Unders (BOTH).
-# Chase and Pinnacle shadow remain tracking-only until TRACKING_MIN_GRADED (150+) graded plays.
+# Active 3-rule roster (Dec 11): 🍀 Lucky Charm Unders, 🌎 Universal Sharp Unders,
+# and 📈 Lucky Charm 2.0 + Strict Retail Unders.
+# Pinnacle shadow remains tracking-only until TRACKING_MIN_GRADED (150+) graded plays.
 TRACKING_MIN_GRADED = 150
 
 
 def meets_bet_list(row):
-    if (row.get("Bookmaker") or "").strip() == "Novig":
-        return meets_lucky(row) or meets_core_unders(row)
-    return meets_lucky(row) or meets_retail(row) or meets_core_unders(row)
+    return meets_lucky(row) or meets_universal(row) or meets_lucky2(row)
 
 
 # ---------------------------------------------------------------- calibration
