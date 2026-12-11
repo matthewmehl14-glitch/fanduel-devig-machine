@@ -1,0 +1,37 @@
+name: Daily Plays Summary
+
+on:
+  workflow_dispatch:
+    inputs:
+      upcoming_only:
+        description: "Pregame only (hide games that already started or finished)"
+        required: false
+        default: false
+        type: boolean
+      date:
+        description: "Date in YYYY-MM-DD (Central Time) — leave blank for today"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests tzdata
+
+      - name: Post daily plays summary to Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          UPCOMING_ONLY: ${{ inputs.upcoming_only }}
+          SUMMARY_DATE: ${{ inputs.date }}
+        run: python daily_summary.py
