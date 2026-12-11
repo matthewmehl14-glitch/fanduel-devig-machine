@@ -32,13 +32,14 @@ from common import (
     GEM_BACKTEST_FROM, GEM_START, meets_gemini,
     PJ_BACKTEST_FROM, PJ_START, meets_pj,
     MERICA_BACKTEST_FROM, MERICA_START, meets_merica,
-    RETAIL_BACKTEST_FROM, RETAIL_BOOKS, RETAIL_START, meets_retail,
-    CORE_UNDERS_BACKTEST_FROM, CORE_UNDERS_START, meets_core_unders, TRACKING_MIN_GRADED,
+    RETAIL_BOOKS, TRACKING_MIN_GRADED,
+    UNIVERSAL_BACKTEST_FROM, UNIVERSAL_START, meets_universal,
+    LUCKY2_BACKTEST_FROM, LUCKY2_START, meets_lucky2,
     CAL_MIN_EDGE, CAL_TRACK_START, fit_calibration, passes_calibration, CT,
     R5_BACKTEST_FROM, R5_BOOK, R5_MAX_ODDS, R5_MIN_ODDS, R5_START, meets_rule5,
     R3_BACKTEST_FROM, R3_MAX_EDGE, R3_MAX_ODDS, R3_MIN_EDGE, R3_MIN_ODDS, R3_START, meets_rule3, UNIT_SIZE, american_to_decimal, load_rows, match_name,
     normalize_name, parse_american, parse_iso, safe_float, save_rows, similarity,
-    PIN_SHADOW_FILE, withpin_view, CHASE_START,
+    PIN_SHADOW_FILE, withpin_view,
 )
 
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
@@ -473,8 +474,8 @@ def _bucket(rows):
 # to the odds you got. Positive = your price was better than where the market closed ("beat the close").
 CLV_RULES = [
     ("Lucky Charm", meets_lucky, LUCKY_START),
-    ("Retail", meets_retail, RETAIL_START),
-    ("Core U (BOTH)", meets_core_unders, CORE_UNDERS_START),
+    ("Universal Sharp", meets_universal, UNIVERSAL_START),
+    ("Lucky 2.0+Ret", meets_lucky2, LUCKY2_START),
     ("Calienta", meets_calienta, CAL_START),
     ("PJ", meets_pj, PJ_START),
     ("Hope", meets_hope, HOPE_START),
@@ -832,27 +833,6 @@ def build_report(batch, all_rows, shadow_rows=None):
         kvalue = "No graded Calienta plays yet."
     fields.append({"name": "🚒 Calienta (NHL SOG Unders ≥4%, BOTH • NBA Points Unders, BOTH)", "value": kvalue})
 
-    # 5l) Core Markets Unders (BOTH) — live since CORE_UNDERS_START, plus backtest from CORE_UNDERS_BACKTEST_FROM
-    cu_all = [r for r in graded if meets_core_unders(r) and (r["Timestamp"] or "")[:10] >= CORE_UNDERS_BACKTEST_FROM]
-    cu_live = [r for r in cu_all if r["Timestamp"][:10] >= CORE_UNDERS_START]
-    if cu_all:
-        cudays = defaultdict(list)
-        for r in cu_live:
-            cudays[r["Timestamp"][:10]].append(r)
-        bcu_live, bcu_all = _bucket(cu_live), _bucket(cu_all)
-        cutable = [[f"Since {CORE_UNDERS_START[5:]}", _rec(bcu_live), _units(bcu_live), _roi(bcu_live)]]
-        for cuday in sorted(cudays)[-5:]:
-            b = _bucket(cudays[cuday])
-            cutable.append([cuday[5:], _rec(b), _units(b), _roi(b)])
-        for part, sp in [("  NHL SOG", "icehockey_nhl"), ("  NBA Pts+", "basketball_nba"), ("  NFL Rec", "americanfootball_nfl")]:
-            b = _bucket([r for r in cu_all if r.get("Sport") == sp])
-            cutable.append([part, _rec(b), _units(b), _roi(b)])
-        cutable.append([f"Back {CORE_UNDERS_BACKTEST_FROM[5:]}+", _rec(bcu_all), _units(bcu_all), _roi(bcu_all)])
-        cuvalue = _table(["", "Rec", "Units", "ROI"], cutable, [12, 8, 7, 6])
-    else:
-        cuvalue = "No graded Core Unders plays yet."
-    fields.append({"name": "🎯 Core Unders (BOTH) — NHL SOG • NBA Pts/PR/PRA • NFL Receptions", "value": cuvalue})
-
     # 5m) Lucky Charm — live since LUCKY_START, plus a backtest from LUCKY_BACKTEST_FROM
     lc_all = [r for r in graded if meets_lucky(r) and (r["Timestamp"] or "")[:10] >= LUCKY_BACKTEST_FROM]
     lc_live = [r for r in lc_all if r["Timestamp"][:10] >= LUCKY_START]
@@ -876,8 +856,60 @@ def build_report(batch, all_rows, shadow_rows=None):
         lvalue = _table(["", "Rec", "Units", "ROI"], ltable, [12, 8, 7, 6])
     else:
         lvalue = "No graded Lucky Charm plays yet."
-    fields.append({"name": "🍀 Lucky Charm (Unders only • sharp consensus • fd floor 2% • −139..+139 • no time windows)",
+    fields.append({"name": "🍀 Lucky Charm Unders (sharp consensus • fd floor 2% • no NFL SOLO • −139..+139)",
                    "value": lvalue})
+
+    # 5n) Universal Sharp Unders — live since UNIVERSAL_START, plus backtest from UNIVERSAL_BACKTEST_FROM
+    un_all = [r for r in graded if meets_universal(r) and (r["Timestamp"] or "")[:10] >= UNIVERSAL_BACKTEST_FROM]
+    un_live = [r for r in un_all if r["Timestamp"][:10] >= UNIVERSAL_START]
+    if un_all:
+        udays = defaultdict(list)
+        for r in un_live:
+            udays[r["Timestamp"][:10]].append(r)
+        bu_live, bu_all = _bucket(un_live), _bucket(un_all)
+        utable = [[f"Since {UNIVERSAL_START[5:]}", _rec(bu_live), _units(bu_live), _roi(bu_live)]]
+        for uday in sorted(udays)[-5:]:
+            b = _bucket(udays[uday])
+            utable.append([uday[5:], _rec(b), _units(b), _roi(b)])
+        for part, sp in [("  NBA part", "basketball_nba"), ("  NHL part", "icehockey_nhl"), ("  NFL part", "americanfootball_nfl")]:
+            b = _bucket([r for r in un_all if r.get("Sport") == sp])
+            utable.append([part, _rec(b), _units(b), _roi(b)])
+        for part, f in [("  Retail", lambda r: (r.get("Bookmaker") or "").strip() in RETAIL_BOOKS),
+                        ("  Novig", lambda r: (r.get("Bookmaker") or "").strip() == "Novig")]:
+            b = _bucket([r for r in un_all if f(r)])
+            utable.append([part, _rec(b), _units(b), _roi(b)])
+        utable.append([f"Back {UNIVERSAL_BACKTEST_FROM[5:]}+", _rec(bu_all), _units(bu_all), _roi(bu_all)])
+        uvalue = _table(["", "Rec", "Units", "ROI"], utable, [12, 8, 7, 6])
+    else:
+        uvalue = "No graded Universal Sharp Unders plays yet."
+    fields.append({"name": "🌎 Universal Sharp Unders (Retail −150..+139 ≤8% • Novig −139..+139 4.5–7.5%, no Reb/3s/Saves)",
+                   "value": uvalue})
+
+    # 5o) Lucky Charm 2.0 + Strict Retail Unders — live since LUCKY2_START, plus backtest from LUCKY2_BACKTEST_FROM
+    l2_all = [r for r in graded if meets_lucky2(r) and (r["Timestamp"] or "")[:10] >= LUCKY2_BACKTEST_FROM]
+    l2_live = [r for r in l2_all if r["Timestamp"][:10] >= LUCKY2_START]
+    if l2_all:
+        l2days = defaultdict(list)
+        for r in l2_live:
+            l2days[r["Timestamp"][:10]].append(r)
+        bl2_live, bl2_all = _bucket(l2_live), _bucket(l2_all)
+        l2table = [[f"Since {LUCKY2_START[5:]}", _rec(bl2_live), _units(bl2_live), _roi(bl2_live)]]
+        for l2day in sorted(l2days)[-5:]:
+            b = _bucket(l2days[l2day])
+            l2table.append([l2day[5:], _rec(b), _units(b), _roi(b)])
+        for part, sp in [("  NBA part", "basketball_nba"), ("  NHL part", "icehockey_nhl"), ("  NFL part", "americanfootball_nfl")]:
+            b = _bucket([r for r in l2_all if r.get("Sport") == sp])
+            l2table.append([part, _rec(b), _units(b), _roi(b)])
+        for part, f in [("  Retail", lambda r: (r.get("Bookmaker") or "").strip() in RETAIL_BOOKS),
+                        ("  Novig", lambda r: (r.get("Bookmaker") or "").strip() == "Novig")]:
+            b = _bucket([r for r in l2_all if f(r)])
+            l2table.append([part, _rec(b), _units(b), _roi(b)])
+        l2table.append([f"Back {LUCKY2_BACKTEST_FROM[5:]}+", _rec(bl2_all), _units(bl2_all), _roi(bl2_all)])
+        l2value = _table(["", "Rec", "Units", "ROI"], l2table, [12, 8, 7, 6])
+    else:
+        l2value = "No graded Lucky Charm 2.0 + Strict Retail plays yet."
+    fields.append({"name": "📈 Lucky Charm 2.0 + Strict Retail Unders (Lucky Charm OR Retail Unders −150..+139 ≤8%, sharp+fd≥2%)",
+                   "value": l2value})
 
     # 5p) PJ — live since PJ_START, plus a backtest from PJ_BACKTEST_FROM
     pj_all = [r for r in graded if meets_pj(r) and (r["Timestamp"] or "")[:10] >= PJ_BACKTEST_FROM]
@@ -934,8 +966,8 @@ def build_report(batch, all_rows, shadow_rows=None):
         fields.append({"name": f"🔬 Study weights (shadow, since {first[5:]}) — study edge ≥{STUDY_AGREE_EDGE:g}% vs not",
                        "value": _study_table(st_rows, [("All plays", lambda r: True),
                                                        ("Lucky Charm", meets_lucky),
-                                                       ("Retail", meets_retail),
-                                                       ("Core U BOTH", meets_core_unders),
+                                                       ("Universal", meets_universal),
+                                                       ("Lucky 2.0", meets_lucky2),
                                                        ("Calienta", meets_calienta)])})
         cur = _clv_values(st_rows)
         stc = [v for v in (safe_float(r.get("Study CLV %")) for r in st_rows) if v is not None]
@@ -954,7 +986,7 @@ def build_report(batch, all_rows, shadow_rows=None):
     # 5g2) 🧮 Model probability: is it calibrated, and do plays it agrees with do better?
     mrows = _model_rows(graded)
     if mrows:
-        groups = [("All plays", lambda r: True), ("Lucky", meets_lucky), ("Retail", meets_retail), ("Core U", meets_core_unders)]
+        groups = [("All plays", lambda r: True), ("Lucky", meets_lucky), ("Universal", meets_universal), ("Lucky 2.0", meets_lucky2)]
         tbl = []
         for label, f in groups:
             a, d = _model_split([r for r in graded if f(r)])
@@ -972,8 +1004,8 @@ def build_report(batch, all_rows, shadow_rows=None):
         fields.append({"name": f"📌 Pinnacle shadow since {PIN_TEST_START[5:]} (tracking only • "
                                f"{pin_shadow_decided}/{TRACKING_MIN_GRADED} graded, flat 1u)",
                        "value": _pin_table(pin_main, pin_shadow,
-                                           [("Lucky", meets_lucky), ("Retail", meets_retail),
-                                            ("Core U", meets_core_unders), ("All plays", lambda r: True)])})
+                                           [("Lucky", meets_lucky), ("Universal", meets_universal),
+                                            ("Lucky 2.0", meets_lucky2), ("All plays", lambda r: True)])})
 
     # 5h) Closing line value — does beating the close still predict results? and each rule's rate
     clv_graded = [r for r in graded if r.get("Method") and safe_float(r.get("CLV %")) is not None]
@@ -1062,7 +1094,7 @@ def build_report(batch, all_rows, shadow_rows=None):
             out += f"\n🟢 vs Novig close: beat {sum(x > 0 for x in nv) / len(nv) * 100:.0f}% of {len(nv)} • avg {sum(nv) / len(nv):+.2f}"
         return out
 
-    lucky_val = ("Unders only • sharp consensus • fd floor 2% • −139 to +139 • no time windows\n"
+    lucky_val = ("Unders only • sharp consensus • fd floor 2% • no NFL SOLO • −139 to +139\n"
                  + _rule_section(meets_lucky, lc_all, lc_live, LUCKY_START, LUCKY_BACKTEST_FROM))
     if pin_main or pin_shadow:
         _, lo, po = _pin_split(pin_main, pin_shadow, meets_lucky)
@@ -1071,25 +1103,12 @@ def build_report(batch, all_rows, shadow_rows=None):
             lucky_val += (f"\n📌 Pinnacle shadow ({pin_shadow_decided}/{TRACKING_MIN_GRADED} graded, tracking only): "
                           f"with {a[0]} ({a[1]}u) • without {b[0]} ({b[1]}u)")
     compact.append({"name": "🍀 Lucky Charm Unders  ⬅ main focus", "value": lucky_val})
-    rt_all = [r for r in graded if meets_retail(r) and (r["Timestamp"] or "")[:10] >= RETAIL_BACKTEST_FROM]
-    rt_live = [r for r in rt_all if r["Timestamp"][:10] >= RETAIL_START]
-    compact.append({"name": "⚡ Retail",
-                    "value": "DK / BetMGM / Caesars / FanDuel • −150 to +130 • edge ≤8% • Unders or Study ≥3.5%\n"
-                             + _rule_section(meets_retail, rt_all, rt_live, RETAIL_START, RETAIL_BACKTEST_FROM)})
-    compact.append({"name": "🎯 Core Unders (BOTH)",
-                    "value": "NHL SOG • NBA Pts/PR/PRA • NFL Receptions • Unders, BOTH (includes Calienta)\n"
-                             + _rule_section(meets_core_unders, cu_all, cu_live, CORE_UNDERS_START, CORE_UNDERS_BACKTEST_FROM)})
-    ch_rows = [r for r in graded if r.get("Chase") and (r["Timestamp"] or "")[:10] >= CHASE_START]
-    if ch_rows:
-        ch_decided = sum(r["Result"] in ("WIN", "LOSS", "PUSH") for r in ch_rows)
-        ret_other = [r for r in graded if (r["Timestamp"] or "")[:10] >= CHASE_START and not r.get("Chase")
-                     and r["Bookmaker"] in ("DraftKings", "BetMGM", "Caesars")]
-        tbl = [["Confirmed"] + _flat([r for r in ch_rows if r["Chase"] == "confirmed"]),
-               ["Unconfirmed"] + _flat([r for r in ch_rows if r["Chase"] != "confirmed"]),
-               ["Other DK/MGM/CZR"] + _flat(ret_other)]
-        compact.append({"name": f"🏃 Chase since {CHASE_START[5:]} (tracking only • {ch_decided}/{TRACKING_MIN_GRADED} graded)",
-                        "value": "FanDuel moved ≥3 pts, retail book stale • confirmed = Novig moved too (not on bet list)\n"
-                                 + _table(["", "Rec", "Units", "ROI", "BeatCl", "NovCLV"], tbl, [16, 8, 7, 5, 7, 7])})
+    compact.append({"name": "🌎 Universal Sharp Unders",
+                    "value": "Unders • sharp+fd≥2% • no NFL SOLO • Retail −150..+139 (≤8%) or Novig −139..+139 (4.5–7.5%, no Reb/3s/Saves)\n"
+                             + _rule_section(meets_universal, un_all, un_live, UNIVERSAL_START, UNIVERSAL_BACKTEST_FROM)})
+    compact.append({"name": "📈 Lucky Charm 2.0 + Strict Retail Unders",
+                    "value": "Lucky Charm Unders OR Soft Retail Unders (−150..+139 • edge ≤8% • sharp+fd≥2% • no NFL SOLO)\n"
+                             + _rule_section(meets_lucky2, l2_all, l2_live, LUCKY2_START, LUCKY2_BACKTEST_FROM)})
 
     # (🔬 study weights retired from the card on Nov 12; still logged and in the Full report)
     footer = ("⚠️ **Totals mismatch:** " + "; ".join(failed)) if failed else "✅ Totals verified"
