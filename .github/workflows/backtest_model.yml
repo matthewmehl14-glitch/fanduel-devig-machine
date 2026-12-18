@@ -6,8 +6,11 @@ on:
 permissions:
   contents: write
 
+# Own queue: the backtest only writes backtest_report.txt / backtest_model.csv and can run 90 minutes. Sharing the
+# csv-writer queue let a long backtest hold the lock while newer scanner / grader runs replaced each other in line
+# (GitHub keeps only one pending run per group).
 concurrency:
-  group: csv-writer
+  group: model-backtest
   cancel-in-progress: false
 
 jobs:
@@ -37,6 +40,10 @@ jobs:
           git add backtest_report.txt backtest_model.csv
           if ! git diff --quiet --cached; then
             git commit -m "Model backtest results"
-            git pull origin main --rebase
-            git push
+            for i in 1 2 3; do
+              if git pull --rebase origin main && git push; then break; fi
+              git rebase --abort 2>/dev/null || true
+              if [ "$i" = 3 ]; then echo "push failed 3 times"; exit 1; fi
+              echo "push rejected, retrying ($i/3)"; sleep $((i * 5))
+            done
           fi

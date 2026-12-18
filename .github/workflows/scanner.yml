@@ -39,11 +39,15 @@ jobs:
             git add ev_plays_log.csv
             [ -f line_history.csv ] && git add line_history.csv
             [ -f pinnacle_shadow.csv ] && git add pinnacle_shadow.csv
-            [ -f chase_state.json ] && git add chase_state.json
+            [ -f fd_watch.json ] && git add fd_watch.json
             if ! git diff --quiet --cached; then
               git commit -m "Auto-log new EV plays"
-              git pull origin main --rebase
-              git push
+              for i in 1 2 3; do
+                if git pull --rebase origin main && git push; then break; fi
+                git rebase --abort 2>/dev/null || true
+                if [ "$i" = 3 ]; then echo "push failed 3 times"; exit 1; fi
+                echo "push rejected, retrying ($i/3)"; sleep $((i * 5))
+              done
             fi
           else
             echo "No edges found. CSV was not created, skipping commit."

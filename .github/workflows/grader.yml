@@ -15,6 +15,10 @@ on:
         description: 'Full report (all tables: methods, books, line movement)'
         type: boolean
         default: false
+      regrade_voids:
+        description: 'Re-check football "not in box score" voids against ESPN game logs (run once after the Dec 18 update)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -43,6 +47,7 @@ jobs:
           REGRADE: ${{ inputs.regrade && '1' || '0' }}
           REPORT_ONLY: ${{ inputs.report_only && '1' || '0' }}
           FULL_REPORT: ${{ inputs.full_report && '1' || '0' }}
+          REGRADE_VOIDS: ${{ inputs.regrade_voids && '1' || '0' }}
         run: python grader.py
 
       - name: Commit and Push Settled Bets
@@ -55,7 +60,11 @@ jobs:
             [ -f pinnacle_shadow.csv ] && git add pinnacle_shadow.csv
             if ! git diff --quiet --cached; then
               git commit -m "Auto-grade settled EV plays"
-              git pull origin main --rebase
-              git push
+              for i in 1 2 3; do
+                if git pull --rebase origin main && git push; then break; fi
+                git rebase --abort 2>/dev/null || true
+                if [ "$i" = 3 ]; then echo "push failed 3 times"; exit 1; fi
+                echo "push rejected, retrying ($i/3)"; sleep $((i * 5))
+              done
             fi
           fi
