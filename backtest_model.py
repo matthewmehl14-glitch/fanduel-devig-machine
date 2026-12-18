@@ -11,7 +11,7 @@ compares four versions of the model on exactly the same plays:
 
 and reports:
   A. projection accuracy  (MAE / RMSE vs the actual stat, next to the book's line as a baseline)
-  B. probability accuracy (Brier, log loss, calibration, next to the scanner's own fair price)
+  B. probability accuracy (Brier, log loss, calibration, next to the bet price and the scanner's fair price)
   C. betting              (flat 1u record / ROI when the model agrees vs disagrees, overall, Lucky,
                            Retail, by sport and market, and both halves of the period)
 
@@ -91,7 +91,7 @@ def build():
         line = safe_float(r["Line"])
         under = r["Side"].strip().lower() == "under"
         dec = dec_odds(r["Odds"])
-        rec = {"row": r, "under": under, "dec": dec, "profit": flat_profit(r),
+        rec = {"row": r, "under": under, "dec": dec, "price": 1 / dec, "profit": flat_profit(r),
                "actual": safe_float(r.get("Actual")), "line": line,
                "mkt": (safe_float(r.get("True Prob %")) or 0) / 100 or None,
                "date": (r["Timestamp"] or "")[:10], "games": len(games)}
@@ -206,18 +206,22 @@ def report(eligible, recs, status):
         S.append("By market (30+ plays):\n" + table(["", "Plays", "Line", LIVE], rows, [26, 6, 7, 7]))
 
     # B. probability accuracy
-    S.append("\nB. PROBABILITY ACCURACY (wins/losses only; lower is better; 'Market' = scanner's fair price)")
+    S.append("\nB. PROBABILITY ACCURACY (wins/losses only; lower is better)\n"
+             "'Bet price' = 1/decimal odds where the play was logged (vig included): the benchmark a model must beat.\n"
+             "'Scanner fair' = the scanner's True Prob % (it runs a few points high, so it is not a fair benchmark).")
     wl = [x for x in recs if x["row"]["Result"] in ("WIN", "LOSS") and x["mkt"]]
     rows = []
-    for v in ["Market"] + [v for v, _ in VARIANTS] + [f"Blend {LIVE}+Mkt"]:
+    for v in ["Bet price", "Scanner fair"] + [v for v, _ in VARIANTS] + [f"Blend {LIVE}+Price"]:
         pairs = []
         for x in wl:
             y = x["row"]["Result"] == "WIN"
-            if v == "Market":
+            if v == "Bet price":
+                pairs.append((x["price"], y))
+            elif v == "Scanner fair":
                 pairs.append((x["mkt"], y))
             elif v.startswith("Blend"):
                 if LIVE in x:
-                    pairs.append(((x[LIVE]["p"] + x["mkt"]) / 2, y))
+                    pairs.append(((x[LIVE]["p"] + x["price"]) / 2, y))
             elif v in x:
                 pairs.append((x[v]["p"], y))
         b, ll = brier_ll(pairs)
@@ -225,7 +229,7 @@ def report(eligible, recs, status):
             avg = sum(p for p, _ in pairs) / len(pairs) * 100
             act = sum(y for _, y in pairs) / len(pairs) * 100
             rows.append([v, str(len(pairs)), f"{b:.4f}", f"{ll:.4f}", f"{avg:.1f}", f"{act:.1f}"])
-    S.append(table(["", "Plays", "Brier", "LogLoss", "Pred%", "Won%"], rows, [16, 6, 8, 8, 7, 7]))
+    S.append(table(["", "Plays", "Brier", "LogLoss", "Pred%", "Won%"], rows, [20, 6, 8, 8, 7, 7]))
     bins = [(0, 45), (45, 50), (50, 55), (55, 60), (60, 65), (65, 70), (70, 75), (75, 101)]
     rows = []
     for lo, hi in bins:
@@ -233,12 +237,12 @@ def report(eligible, recs, status):
         if not sub:
             continue
         pred = sum(x[LIVE]["p"] for x in sub) / len(sub) * 100
-        mkt = sum(x["mkt"] for x in sub) / len(sub) * 100
+        mkt = sum(x["price"] for x in sub) / len(sub) * 100
         act = sum(x["row"]["Result"] == "WIN" for x in sub) / len(sub) * 100
         lab = f"<{hi}%" if lo == 0 else (f"{lo}%+" if hi > 100 else f"{lo}-{hi - 0.1:g}%")
         rows.append([lab, str(len(sub)), f"{pred:.1f}", f"{mkt:.1f}", f"{act:.1f}", f"{act - pred:+.1f}"])
     S.append(f"Calibration, {LIVE} (bucket = model's win chance for the side logged):\n"
-             + table(["Model", "Plays", "Model%", "Mkt%", "Won%", "Won−Model"], rows, [10, 6, 7, 6, 6, 10]))
+             + table(["Model", "Plays", "Model%", "Price%", "Won%", "Won−Model"], rows, [10, 6, 7, 7, 6, 10]))
 
     # C. betting
     S.append(f"\nC. BETTING (flat 1u at the logged odds; ± = 95% range; agree = model edge > 0)")
